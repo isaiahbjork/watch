@@ -48,7 +48,7 @@ def task_text(event: dict, odom_xy, map_xy, map_name, accuracy_m) -> str:
 
 
 def rule_task_text(rule, event, odom_xy, map_xy, map_name, accuracy_m, snapshot_url) -> str:
-    """Contract v1.1: "Watch rule '<text>': <description> at (x,y) [snapshot]. Go photograph it and report.""""
+    """Contract v1.1: "Watch rule '<text>': <description> at (x,y) [snapshot]. Go photograph it and report." """
     desc = event.get("description") or event.get("label") or "something"
     if odom_xy is not None:
         where = f"at about ({odom_xy[0]:.1f}, {odom_xy[1]:.1f}) in your odom frame"
