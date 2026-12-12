@@ -28,7 +28,9 @@ section { display: none; } section.on { display: block; }
 .card { background: var(--panel); border: 1px solid var(--line); border-radius: var(--radius); padding: 14px; margin-bottom: var(--gap); }
 .row { display: flex; gap: var(--gap); flex-wrap: wrap; align-items: center; }
 .grid2 { display: grid; grid-template-columns: minmax(0, 2fr) minmax(0, 1fr); gap: var(--gap); }
-@media (max-width: 800px) { .grid2 { grid-template-columns: 1fr; } }
+@media (max-width: 800px) { .grid2 { grid-template-columns: minmax(0, 1fr); } }
+@media (max-width: 600px) { #stat { margin-left: 0; width: 100%; } nav { overflow-x: auto; flex-wrap: nowrap; max-width: 100%; } }
+html, body { overflow-x: hidden; } .mono { overflow-wrap: anywhere; }
 .media { position: relative; width: 100%; background: #000; border-radius: 8px; overflow: hidden; }
 .media img, .media canvas { display: block; width: 100%; height: auto; }
 .media canvas.over { position: absolute; inset: 0; height: 100%; cursor: crosshair; }
@@ -63,7 +65,7 @@ h2 { font-size: 15px; margin: 0 0 8px; } h3 { font-size: 13px; margin: 12px 0 6p
 <section id="live" class="on">
   <div class="grid2">
     <div class="card"><div class="media"><img id="stream" alt="live view"></div>
-      <p class="muted">Boxes: detections (orange-blue = the robot, ignored). Dot = foot point used for the ground position. Black = privacy mask.</p></div>
+      <p class="muted">Yellow boxes: detections. Orange box and cross: the robot itself (never an event). Dot = foot point used for the ground position. Black = privacy mask.</p></div>
     <div>
       <div class="card"><h2>Status</h2><div id="statusbox" class="mono"></div></div>
       <div class="card"><h2>Latest events</h2><div id="latest"></div></div>
@@ -167,6 +169,7 @@ document.querySelectorAll('#tabs button').forEach(b => b.onclick = () => {
   if (b.dataset.t === 'settings') loadSettings();
 });
 $('#stream').src = '/stream.mjpg';
+if (location.hash) { const b = document.querySelector(`#tabs button[data-t="${location.hash.slice(1)}"]`); if (b) setTimeout(() => b.click(), 0); }
 
 // websocket
 function connect() {

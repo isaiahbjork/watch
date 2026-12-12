@@ -146,6 +146,8 @@ class Pipeline:
                       "motion_frac": 0.0, "cpu_pct_watch": None, "cpu_pct_ffmpeg": None, "events": 0,
                       "source": None, "error": None, "tags_seen": 0, "robot_suppressed": 0}
         self.last_boxes: list[dict] = []
+        self._det_busy_until = 0.0
+        self._det_last = -1e9
         self._recent_events: list[tuple[float, str, float, float]] = []
 
     # config ----------------------------------------------------------------------------------------------
@@ -242,7 +244,27 @@ class Pipeline:
         self.stats["tags_seen"] = self.tags.seen
         boxes: list[Box] = []
         dcfg = self.cfg["detector"]
-        for r in regions:
+        # CPU budget: at most `max_crops` detector runs per frame (largest regions first; the rest are merged into
+        # one crop), and none while the previous detector frame overran the frame period (catch up first).
+        max_crops = int(dcfg.get("max_crops", 2))
+        if len(regions) > max_crops:
+            regions = sorted(regions, key=lambda r: -(r[2] - r[0]) * (r[3] - r[1]))
+            rest = regions[max_crops - 1:]
+            regions = regions[:max_crops - 1] + [(min(r[0] for r in rest), min(r[1] for r in rest),
+                                                  max(r[2] for r in rest), max(r[3] for r in rest))]
+        period = 1.0 / max(float(self.cfg["camera"].get("fps", 4)), 0.1)
+        min_gap = 1.0 / max(float(dcfg.get("max_hz", 2.0)), 0.05)
+        if regions and t - self._det_last < min_gap:  # frame time: deterministic for files/tests
+            regions = []  # motion still tracked; the detector rests until its next slot
+        if self._det_busy_until > time.monotonic():
+            self.stats["detector_skipped"] = self.stats.get("detector_skipped", 0) + 1
+            regions_det = []
+        else:
+            regions_det = regions
+        t_det = time.monotonic()
+        if regions_det:
+            self._det_last = t
+        for r in regions_det:
             if isinstance(self.detector, MotionOnlyDetector):
                 boxes.append(Box("motion", 0.5, *r))
                 continue
@@ -251,6 +273,9 @@ class Pipeline:
                 boxes.append(b.shifted(x0, y0))
             self.stats["detector_ms"] = round(self.detector.last_ms or 0, 1)
             self.stats["detector_runs"] += 1
+        spent = time.monotonic() - t_det
+        if spent > 0.8 * period:  # the detector ate most of a frame period: give the CPU the next one
+            self._det_busy_until = time.monotonic() + spent
         # one object seen from two overlapping crops: keep the stronger box
         boxes.sort(key=lambda b: -b.confidence)
         uniq: list[Box] = []

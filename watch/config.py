@@ -21,11 +21,13 @@ DEFAULTS: dict = {
     "detector": {
         "kind": "dfine",  # dfine | motion
         "min_confidence": 0.45,
-        "threads": 2,
+        "threads": 1,
         "labels": ["person", "dog", "cat", "bird", "bicycle", "car", "motorcycle", "truck", "bear", "horse",
                    "sheep", "cow", "backpack", "suitcase", "handbag", "sports ball"],
         "min_hits": 2,  # frames a track must be seen before it becomes an event
         "min_box_px": 12,
+        "max_crops": 1,  # detector runs per frame at most (CPU cap); more regions are merged into one crop
+        "max_hz": 2.0,  # detector runs per second at most (motion gate still runs every frame)
     },
     "zones": [],  # see watch/zones.py
     "calibration": None,  # HomographyCal / PinholeCal dict (watch/geometry.py)

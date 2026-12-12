@@ -77,7 +77,28 @@ class FfmpegSource(Source):
     def _start(self):
         self.proc = subprocess.Popen(self.cmd, stdout=subprocess.PIPE, stderr=subprocess.PIPE, bufsize=0)
         self._err: list[str] = []
+        self._latest = None  # (t, frame): a reader thread keeps only the newest, so a slow consumer never sees
+        self._seq = 0        # stale buffered frames (stamps stay honest for calibration)
+        self._got = 0
+        self._cond = threading.Condition()
+        self._eof = False
+        self.dropped = 0
         threading.Thread(target=self._drain, daemon=True).start()
+        threading.Thread(target=self._reader, daemon=True).start()
+
+    def _reader(self):
+        while True:
+            r = self._read_one()
+            with self._cond:
+                if r is None:
+                    self._eof = True
+                    self._cond.notify_all()
+                    return
+                if self._latest is not None and self._got < self._seq:
+                    self.dropped += 1
+                self._latest = r
+                self._seq += 1
+                self._cond.notify_all()
 
     def _drain(self):
         for line in iter(self.proc.stderr.readline, b""):
@@ -87,6 +108,17 @@ class FfmpegSource(Source):
                 del self._err[:-20]
 
     def read(self):
+        with self._cond:
+            while self._got >= self._seq and not self._eof:
+                self._cond.wait(5.0)
+                if self.proc.poll() is not None and self._got >= self._seq:
+                    break
+            if self._got >= self._seq:
+                return None
+            self._got = self._seq
+            return self._latest
+
+    def _read_one(self):
         buf = bytearray()
         while len(buf) < self._frame_bytes:
             chunk = self.proc.stdout.read(self._frame_bytes - len(buf))

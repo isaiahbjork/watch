@@ -93,10 +93,10 @@ def test_end_to_end_event_ground_point(tmp_path, dfine, cat):
     assert len(evs) == 1, evs
     e = evs[0]
     assert e["label"] == "cat"
-    # the event is raised on the 2nd sighting (min_hits 2)
-    tx, ty = path[1]
-    err = math.hypot(e["ground"]["x"] - tx, e["ground"]["y"] - ty)
-    assert err < 0.35, (e["ground"], (tx, ty))
+    # raised on the 2nd detector sighting (min_hits 2; the detector runs at <= 2 Hz): compare with the nearest
+    # true position on the path
+    err = min(math.hypot(e["ground"]["x"] - tx, e["ground"]["y"] - ty) for tx, ty in path)
+    assert err < 0.10, (e["ground"], path)
     snap = cv2.imread(str(store.snap / f"{e['id']}.jpg"))
     assert snap is not None and snap[50, 50].max() < 30  # exclude zone blacked out on disk
     assert store.list()[0]["id"] == e["id"]
