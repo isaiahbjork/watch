@@ -84,6 +84,7 @@ class HeelAdapter(RobotAdapter):
         self._watchers: dict[str, callable] = {}  # task id -> on_update
         self._dispatch: dict[str, dict] = {}  # task id -> dispatch dict
         self.last_error: str | None = None
+        self._reg_wake = asyncio.Event()
 
     # lifecycle -------------------------------------------------------------------------------------------
     async def start(self):
@@ -309,7 +310,15 @@ class HeelAdapter(RobotAdapter):
                 raise
             except Exception as e:
                 self.registered, self.register_status = False, type(e).__name__
-            await asyncio.sleep(every_s)
+            self._reg_wake.clear()
+            try:
+                await asyncio.wait_for(self._reg_wake.wait(), every_s)
+            except asyncio.TimeoutError:
+                pass
+
+    def register_now(self):
+        """Re-register at once (calibration, zones or rules changed: the hub's meta follows)."""
+        self._reg_wake.set()
 
     async def unregister(self, cam_id: str):
         base = self._http_base()

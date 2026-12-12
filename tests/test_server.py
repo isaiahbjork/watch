@@ -122,6 +122,7 @@ def test_hub_camera_contract_shapes(tmp_path):
             info = app.camera_info()
             assert info["id"] == "watch-side-yard" and info["source_url"].endswith("/video.mjpeg")
             assert info["events_url"].endswith("/hub/events") and info["calibrated"] is False
+            assert info["meta"] == {"rules_active": 0}  # v1.2: uncalibrated = no pose/footprint
             ws = await cl.ws_connect("/hub/events")
             await asyncio.sleep(0.05)
             ev = Event("Side Yard", "cat", 0.8, [960, 540, 1056, 648], [1008, 648], {"x": 1.0, "y": 2.0, "frame": "M", "map": None})

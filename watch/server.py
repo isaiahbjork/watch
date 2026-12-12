@@ -80,6 +80,8 @@ class App:
     def _rules_changed(self):
         """The detector also looks for every label an active rule needs."""
         self.pipe.extra_labels = self.rules.labels()
+        if getattr(self, "loop", None):
+            self.loop.call_soon_threadsafe(self.placement_changed)
 
     def _rule_zone_check(self, zones, event) -> bool:
         import cv2
@@ -272,8 +274,27 @@ class App:
                 "source_url": base + "/video.mjpeg", "w": sw, "h": int(round(sw * self.pipe.size[1] / self.pipe.size[0])),
                 "fps": self.cfg["camera"]["fps"], "calibrated": self.pipe.cal is not None,
                 "events_url": f"ws://127.0.0.1:{srv['port']}/hub/events", "watch_url": base,
-                "rules_active": len([r for r in self.rules.active()
-                                     if r.get("cameras") == "all" or self.camera_id() in (r.get("cameras") or [])])}
+                "rules_active": self.rules_active(), "meta": self.camera_meta()}
+
+    def rules_active(self) -> int:
+        return len([r for r in self.rules.active()
+                    if r.get("cameras") == "all" or self.camera_id() in (r.get("cameras") or [])])
+
+    def camera_meta(self) -> dict:
+        """External cameras v1.2 meta (watch/meta.py); cached until calibration / zones / rules change."""
+        key = (id(self.pipe.cal), json.dumps(self.cfg.get("zones") or []), self.rules_active(),
+               self.cfg["camera"].get("hfov_deg"))
+        if getattr(self, "_meta_key", None) != key:
+            from .meta import camera_meta
+            self._meta = camera_meta(self.pipe.cal, self.cfg.get("zones") or [], self.pipe.size,
+                                     self.cfg["camera"].get("hfov_deg"), key[2])
+            self._meta_key = key
+        return self._meta
+
+    def placement_changed(self):
+        """Calibration / zones / rules changed: re-register now (not in up to 10 s)."""
+        if self.robot is not None and hasattr(self.robot, "register_now"):
+            self.robot.register_now()
 
     def hub_event(self, d) -> dict:
         """An event in the hub's camera_event shape: box [x, y, w, h] as 0..1 of the frame."""
@@ -344,6 +365,7 @@ class App:
             self.cfg.update(patch)
             if "zones" in patch:
                 self.pipe.set_zones(self.cfg["zones"])
+                self.placement_changed()
             if "vision" in patch:
                 v = self.cfg["vision"]
                 self.judge.enabled = bool(v.get("enabled"))
@@ -361,6 +383,7 @@ class App:
         if req.method == "DELETE":
             self.cfg.update({"calibration": None})
             self.pipe.set_calibration(None)
+            self.placement_changed()
         cal = self.pipe.cal
         return web.json_response(None if cal is None else cal.to_dict())
 
@@ -372,6 +395,7 @@ class App:
             return web.json_response({"ok": False, "reason": str(e)}, status=400)
         self.cfg.update({"calibration": cal.to_dict()})
         self.pipe.set_calibration(cal)
+        self.placement_changed()
         return web.json_response({"ok": True, "calibration": cal.to_dict()})
 
     async def api_cal_tag(self, req):
@@ -400,6 +424,7 @@ class App:
             self.cfg.update({"calibration": self.pending_cal.to_dict()})
             self.pipe.set_calibration(self.pending_cal)
             self.pending_cal = None
+            self.placement_changed()
         else:
             return web.json_response({"ok": False, "reason": "action: start|stop|solve|apply"}, status=400)
         return web.json_response({"ok": True, "status": self.status()["tag_collect"]})

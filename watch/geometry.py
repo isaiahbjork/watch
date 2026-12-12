@@ -71,6 +71,10 @@ class HomographyCal:
         p = np.asarray(self.H, float) @ np.array([u, v, 1.0])
         if abs(p[2]) < 1e-12:
             return None
+        if self.points:  # beyond the horizon the scale flips sign: no ground point there
+            q = np.asarray(self.H, float) @ np.array([self.points[0][0], self.points[0][1], 1.0])
+            if np.sign(q[2]) != np.sign(p[2]):
+                return None
         return float(p[0] / p[2]), float(p[1] / p[2])
 
     def ground_to_pixel(self, x: float, y: float) -> tuple[float, float] | None:
