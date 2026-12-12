@@ -148,6 +148,7 @@ class Pipeline:
                       "source": None, "error": None, "tags_seen": 0, "robot_suppressed": 0}
         self.last_boxes: list[dict] = []
         self._det_busy_until = 0.0
+        self.extra_labels: set[str] = set()  # labels active rules need (server keeps it current)
         self._det_last = -1e9
         self._recent_events: list[tuple[float, str, float, float]] = []
 
@@ -160,7 +161,8 @@ class Pipeline:
                 self._detector = MotionOnlyDetector()
             else:
                 self._detector = DFineDetector(min_confidence=d.get("min_confidence", 0.45),
-                                               threads=d.get("threads", 2), labels=d.get("labels"))
+                                               threads=d.get("threads", 2), labels=None)  # filtered per frame
+                # (config labels + labels active rules need)
         return self._detector
 
     def set_zones(self, zones):
@@ -314,7 +316,10 @@ class Pipeline:
         boxes.sort(key=lambda b: -b.confidence)
         uniq: list[Box] = []
         from .detector import iou
+        allowed = set(dcfg.get("labels") or []) | self.extra_labels
         for b in boxes:
+            if allowed and b.label not in allowed and b.label != "motion":
+                continue
             if (b.x1 - b.x0) < dcfg.get("min_box_px", 12) or (b.y1 - b.y0) < dcfg.get("min_box_px", 12):
                 continue
             if not point_watched(self.mask, *b.foot):

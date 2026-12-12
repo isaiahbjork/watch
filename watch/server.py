@@ -5,6 +5,9 @@
     GET  /frame.jpg                latest frame, 960 px wide, exclude zones blacked out (for calibration clicks)
     GET  /video.mjpeg              the same frames as a stream, no boxes (what a robot hub shows its users)
     WS   /hub/events               events in the hub's camera_event shape (brief "External cameras" v1)
+    GET  /rules  POST /rules {text, action?, active_until?, cameras?, labels?, zones?, cooldown_s?, created_by?}
+    DELETE /rules/{id}             standing orders (watch/rules.py, contract v1.1)
+    GET  /events?since=&camera=&limit=   recent events, camera_event shape, newest first
     GET  /api/status               pipeline, robot, vision, calibration summary
     GET  /api/events?limit=        newest first
     GET  /api/events/{id}
@@ -37,14 +40,21 @@ WEB = Path(__file__).with_name("web")
 
 
 class App:
-    def __init__(self, cfg, pipeline, store, robot=None, judge: ClaudeJudge | None = None):
+    def __init__(self, cfg, pipeline, store, robot=None, judge: ClaudeJudge | None = None, rules=None):
         self.cfg, self.pipe, self.store, self.robot = cfg, pipeline, store, robot
         self.judge = judge or ClaudeJudge(**cfg["vision"])
+        if rules is None:
+            from .rules import Rules
+            rules = Rules(Path(store.root).parent / "rules.json")
+        self.rules = rules
+        self.rules.on_change = self._rules_changed
+        self._rules_changed()
         self.ws: set[web.WebSocketResponse] = set()
         self.hub_ws: set[web.WebSocketResponse] = set()
         self.loop: asyncio.AbstractEventLoop | None = None
         self.pending_cal = None
         self._last_auto: dict[str, float] = {}
+        self._rule_try: dict[str, float] = {}
         pipeline.on_event = self._on_event_thread
 
     # events ----------------------------------------------------------------------------------------------
@@ -63,7 +73,44 @@ class App:
             if v is not None:
                 d = self.store.update(d["id"], vision=v, description=v["description"] or d["description"]) or d
                 await self._broadcast({"t": "event_update", "event": d})
+        await self._run_rules(d, snapshot)
         await self._maybe_auto_dispatch(d)
+
+    # rules (contract v1.1) ---------------------------------------------------------------------------------
+    def _rules_changed(self):
+        """The detector also looks for every label an active rule needs."""
+        self.pipe.extra_labels = self.rules.labels()
+
+    def _rule_zone_check(self, zones, event) -> bool:
+        import cv2
+        import numpy as np
+        W, H = self.pipe.size
+        u, v = event["foot"][0] / W, event["foot"][1] / H
+        return any(cv2.pointPolygonTest(np.array(z.get("points", z) if isinstance(z, dict) else z, np.float32),
+                                        (float(u), float(v)), False) >= 0 for z in zones)
+
+    async def _run_rules(self, d, snapshot):
+        cands = self.rules.candidates(d, self.camera_id(), self._rule_zone_check)
+        if not cands:
+            return
+        loop = asyncio.get_running_loop()
+        for r in cands:
+            if time.time() - self._rule_try.get(r["id"], 0) < 20:  # a burst of events: one Claude look per rule
+                continue
+            self._rule_try[r["id"]] = time.time()
+            v = await loop.run_in_executor(None, self.rules.judge, r, d, snapshot)
+            if v is None or not v["match"]:
+                if v is not None:
+                    log.info("rule %s: no (%s)", r["id"], v["line"])
+                continue
+            self.rules.fired(r["id"])
+            rule = {"id": r["id"], "text": r["text"], "verdict": v["line"], "action": r["action"]}
+            d = self.store.update(d["id"], rule=rule, description=v["line"] or d["description"]) or d
+            log.info("rule %s fired on %s: %s", r["id"], d["id"], v["line"])
+            await self._broadcast({"t": "event_update", "event": d})
+            if r["action"] == "dispatch":
+                await self.dispatch(d["id"], rule=r)
+            break  # one rule per event
 
     def armed(self, d) -> tuple[bool, str]:
         dc = self.cfg["dispatch"]
@@ -91,7 +138,7 @@ class App:
         self._last_auto["any"] = time.time()
         await self.dispatch(d["id"], auto=True)
 
-    async def dispatch(self, ev_id: str, auto=False) -> dict:
+    async def dispatch(self, ev_id: str, auto=False, rule: dict | None = None) -> dict:
         d = self.store.get(ev_id)
         if d is None:
             return {"status": "failed", "reason": "no such event"}
@@ -107,7 +154,11 @@ class App:
         cal = self.pipe.cal
         if cal is not None and cal.residual_m is not None:
             acc = max(0.3, 3 * cal.residual_m)
-        res = await self.robot.dispatch(d, on_update, accuracy_m=acc)
+        if rule:
+            res = await self.robot.dispatch(d, on_update, accuracy_m=acc, rule=rule,
+                                            snapshot_url=f"/cameras/{self.camera_id()}/events/{d['id']}.jpg")
+        else:
+            res = await self.robot.dispatch(d, on_update, accuracy_m=acc)
         res["auto"] = auto
         nd = self.store.update(ev_id, dispatch=res)
         await self._broadcast({"t": "event_update", "event": nd})
@@ -144,6 +195,7 @@ class App:
                             "pending": None if self.pending_cal is None else self.pending_cal.to_dict()},
             "robot": None if self.robot is None else self.robot.status(),
             "vision": self.judge.status(),
+            "rules": self.rules.status(),
             "dispatch": self.cfg["dispatch"],
             "zones": len(self.cfg.get("zones") or []),
             "privacy": {"recording": False, "retention_days": self.cfg["events"]["retention_days"]},
@@ -219,7 +271,9 @@ class App:
                 if src.startswith("http") else "file",
                 "source_url": base + "/video.mjpeg", "w": sw, "h": int(round(sw * self.pipe.size[1] / self.pipe.size[0])),
                 "fps": self.cfg["camera"]["fps"], "calibrated": self.pipe.cal is not None,
-                "events_url": f"ws://127.0.0.1:{srv['port']}/hub/events"}
+                "events_url": f"ws://127.0.0.1:{srv['port']}/hub/events", "watch_url": base,
+                "rules_active": len([r for r in self.rules.active()
+                                     if r.get("cameras") == "all" or self.camera_id() in (r.get("cameras") or [])])}
 
     def hub_event(self, d) -> dict:
         """An event in the hub's camera_event shape: box [x, y, w, h] as 0..1 of the frame."""
@@ -231,7 +285,8 @@ class App:
                 "box": [round(x0 / W, 4), round(y0 / H, 4), round((x1 - x0) / W, 4), round((y1 - y0) / H, 4)],
                 "ground": None if not g else {"x": g["x"], "y": g["y"], "frame": g.get("frame", "M")},
                 "snapshot": f"/cameras/{self.camera_id()}/events/{d['id']}.jpg",
-                "source_snapshot": d["snapshot"], "vision": d.get("vision"), "dispatch": d.get("dispatch")}
+                "source_snapshot": d["snapshot"], "vision": d.get("vision"), "dispatch": d.get("dispatch"),
+                **({"rule": d["rule"]} if d.get("rule") else {})}
 
     async def hub_events_ws(self, req):
         """Events for the hub (contract camera_event), newest state of each event on every change."""
@@ -295,8 +350,7 @@ class App:
                 self.judge.min_interval_s, self.judge.max_per_hour = v["min_interval_s"], v["max_per_hour"]
             if "detector" in patch and self.pipe._detector is not None and hasattr(self.pipe._detector, "min_confidence"):
                 self.pipe._detector.min_confidence = self.cfg["detector"]["min_confidence"]
-                labels = self.cfg["detector"].get("labels")
-                self.pipe._detector.labels = set(labels) if labels else None
+                pass  # labels are filtered per frame from the config (+ active rule labels)
             if "tag" in patch:
                 self.pipe.tags.cfg = self.cfg["tag"]
             if "events" in patch:
@@ -378,6 +432,45 @@ class App:
         return web.json_response({"ok": True, "name": m.get("name"), "frame": "M", "xy": xy.tolist()[:20000],
                                   "robot": None if p is None else [p.x, p.y, p.yaw]})
 
+    async def api_rules(self, req):
+        if req.method == "POST":
+            try:
+                body = await req.json()
+            except ValueError:
+                return web.json_response({"error": "json body"}, status=400)
+            try:
+                r = await asyncio.get_running_loop().run_in_executor(None, self.rules.add, body or {},
+                                                                     [self.camera_id()])
+            except ValueError as e:
+                return web.json_response({"error": str(e)}, status=400)
+            return web.json_response({"rule": r})
+        return web.json_response({"rules": self.rules.listing()})
+
+    async def api_rule_delete(self, req):
+        ok = self.rules.delete(req.match_info["id"])
+        return web.json_response({"ok": ok}, status=200 if ok else 404)
+
+    async def api_hub_events(self, req):
+        """Recent events in the hub's camera_event shape (snapshot = the hub path). since: unix ts or ISO."""
+        q = req.query
+        since = 0.0
+        if q.get("since"):
+            try:
+                since = float(q["since"])
+            except ValueError:
+                from datetime import datetime
+                try:
+                    since = datetime.fromisoformat(q["since"]).timestamp()
+                except ValueError:
+                    return web.json_response({"error": "since: unix seconds or ISO"}, status=400)
+        cam = q.get("camera")
+        limit = max(1, min(int(q.get("limit", 50)), 500))
+        out = [self.hub_event(d) for d in self.store.list(500)
+               if d.get("ts", 0) > since and (not cam or cam == self.camera_id())]
+        for e in out:
+            e.pop("t", None)
+        return web.json_response({"events": out[:limit]})
+
     async def ws_handler(self, req):
         ws = web.WebSocketResponse(heartbeat=20)
         await ws.prepare(req)
@@ -413,6 +506,10 @@ class App:
         r.add_post("/api/ground", self.api_ground)
         r.add_get("/api/robot/map", self.api_robot_map)
         r.add_get("/ws", self.ws_handler)
+        r.add_route("GET", "/rules", self.api_rules)
+        r.add_route("POST", "/rules", self.api_rules)
+        r.add_delete("/rules/{id}", self.api_rule_delete)
+        r.add_get("/events", self.api_hub_events)
         r.add_static("/static/", WEB)
 
         async def on_startup(app):

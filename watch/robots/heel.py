@@ -47,6 +47,22 @@ def task_text(event: dict, odom_xy, map_xy, map_name, accuracy_m) -> str:
             "stop at a polite distance (2 m or more) and only look.")
 
 
+def rule_task_text(rule, event, odom_xy, map_xy, map_name, accuracy_m, snapshot_url) -> str:
+    """Contract v1.1: "Watch rule '<text>': <description> at (x,y) [snapshot]. Go photograph it and report.""""
+    desc = event.get("description") or event.get("label") or "something"
+    if odom_xy is not None:
+        where = f"at about ({odom_xy[0]:.1f}, {odom_xy[1]:.1f}) in your odom frame"
+        if map_xy is not None and map_name:
+            where += f" (map '{map_name}': ({map_xy[0]:.1f}, {map_xy[1]:.1f}))"
+        if accuracy_m:
+            where += f", +/-{accuracy_m:.1f} m, right only for things on the ground"
+    else:
+        where = f"in view of camera '{event.get('camera', 'camera')}' (not calibrated: position unknown)"
+    snap = f" [snapshot {snapshot_url}]" if snapshot_url else ""
+    return (f"Watch rule '{rule['text']}': {desc} {where}{snap}. Go photograph it and report. Follow your normal "
+            "safety rules; if it is a person, stay 2 m or more away and only look.")
+
+
 class HeelAdapter(RobotAdapter):
     name = "heel"
 
@@ -244,20 +260,26 @@ class HeelAdapter(RobotAdapter):
             return (float(o[0]), float(o[1])), (x, y)
         return (x, y), None
 
-    async def dispatch(self, event: dict, on_update, accuracy_m: float | None = None) -> dict:
+    async def dispatch(self, event: dict, on_update, accuracy_m: float | None = None, rule: dict | None = None,
+                       snapshot_url: str | None = None) -> dict:
         if not self.dispatch_url:
             return {"status": "failed", "robot": self.name, "reason": "dispatch is off (no robot.dispatch_url)"}
         g = event.get("ground")
-        if not g:
+        if not g and not rule:
             return {"status": "failed", "robot": self.name, "reason": "event has no ground point (calibrate first)"}
         tid = f"w-{event['id']}"
         try:
             async with self._dlock:
                 ws = await self._dispatch_ws()
-                odom_xy, map_xy = self.to_odom(g)
-                text = task_text(event, odom_xy, map_xy, self.map_name, accuracy_m)
+                odom_xy, map_xy = self.to_odom(g) if g else (None, None)
+                if rule:
+                    text = rule_task_text(rule, event, odom_xy, map_xy, self.map_name, accuracy_m, snapshot_url)
+                else:
+                    text = task_text(event, odom_xy, map_xy, self.map_name, accuracy_m)
                 d = {"status": "sent", "robot": self.name, "task_id": tid, "text": text, "sent_ts": time.time(),
-                     "odom": [round(odom_xy[0], 3), round(odom_xy[1], 3)], "log": []}
+                     "odom": None if odom_xy is None else [round(odom_xy[0], 3), round(odom_xy[1], 3)], "log": []}
+                if rule:
+                    d["rule"] = rule["id"]
                 self._dispatch[tid], self._watchers[tid] = d, on_update
                 await ws.send_str(json.dumps({"t": "agent_task", "id": tid, "chat": f"watch-{event['id']}",
                                               "text": text}))

@@ -26,7 +26,7 @@ class FakeRobot:
     def status(self):
         return {"kind": "fake", "state_ok": True, "pose": None, "map": None, "dispatch_url": "x"}
 
-    async def dispatch(self, ev, on_update, accuracy_m=None):
+    async def dispatch(self, ev, on_update, accuracy_m=None, rule=None, snapshot_url=None):
         self.sent.append((ev, accuracy_m))
         on_update({"status": "working", "log": [{"kind": "say", "text": "on my way"}]})
         return {"status": "sent", "robot": "fake", "task_id": "w-" + ev["id"]}
