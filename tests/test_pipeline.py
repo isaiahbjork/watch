@@ -127,3 +127,34 @@ def test_retention_prunes(tmp_path):
     assert store.prune() == 1
     assert [d["id"] for d in store.list()] == [new.id]
     assert len(EventStore(tmp_path / "ev", retention_days=1).list()) == 1
+
+
+def test_robot_recognised_by_its_tag_without_calibration(tmp_path):
+    """No calibration, no pose: a detection whose box contains the robot's tag is the robot (D-FINE may call the
+    Go2 a dog). A fake detector boxes whatever moved."""
+    from watch.geometry import Pose4, TagMount
+    from watch.synth import draw_robot
+
+    class BoxMotion:
+        name, last_ms = "fake", 1.0
+
+        def detect(self, crop):
+            g = cv2.cvtColor(crop, cv2.COLOR_BGR2GRAY)
+            ys, xs = np.nonzero((g > 200) | (g < 40))  # the tag paper/ink and the grey body edges
+            if len(xs) < 20:
+                return []
+            return [Box("dog", 0.8, xs.min() - 30.0, ys.min() - 30.0, xs.max() + 30.0, ys.max() + 30.0)]
+
+    cam = default_camera()
+    yard = Yard(cam)
+    c = _merge(DEFAULTS, {})
+    c["events"]["cooldown_s"] = 0
+    pipe = Pipeline(c, None, detector=BoxMotion())
+    for i in range(8):
+        pipe.process(i * 0.25, yard.frame())
+    evs = []
+    for j in range(6):
+        f = yard.frame()
+        draw_robot(f, cam, Pose4(4.0 + 0.15 * j, 2.0, 0.30, 0.0), TagMount(size=0.18))
+        evs += pipe.process((8 + j) * 0.25, f)
+    assert evs == [] and pipe.stats["robot_suppressed"] == 1

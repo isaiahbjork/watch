@@ -332,6 +332,11 @@ class Pipeline:
             if g and robot_xy and g["frame"] == robot_xy[2]:
                 is_robot = math.hypot(g["x"] - robot_xy[0], g["y"] - robot_xy[1]) <= \
                     (self.robot and self.cfg["robot"].get("ignore_radius_m", 1.0))
+            if not is_robot and not tr.evented and not getattr(tr, "tag_checked", False):
+                # no calibration needed: the robot wears its tag. Checked once per track, on its box only.
+                tr.tag_checked = True
+                is_robot = tr.is_robot = self._box_has_tag(frame, b)
+            is_robot = is_robot or getattr(tr, "is_robot", False)
             shown.append({"label": tr.label, "conf": round(b.confidence, 2), "box": b.as_list(), "track": tr.id,
                           "ground": g, "robot": is_robot})
             if is_robot:
@@ -356,6 +361,18 @@ class Pipeline:
         self.last_boxes = shown
         self._render(frame, regions, shown, tags)
         return events
+
+    def _box_has_tag(self, frame, b) -> bool:
+        H, W = frame.shape[:2]
+        pw, ph = 0.15 * (b.x1 - b.x0), 0.15 * (b.y1 - b.y0)
+        x0, y0 = int(max(0, b.x0 - pw)), int(max(0, b.y0 - ph))
+        x1, y1 = int(min(W, b.x1 + pw)), int(min(H, b.y1 + ph))
+        crop = frame[y0:y1, x0:x1]
+        if crop.size == 0:
+            return False
+        if max(crop.shape[:2]) < 400:
+            crop = cv2.resize(crop, None, fx=2, fy=2, interpolation=cv2.INTER_CUBIC)
+        return bool(self.tags.det.detect(crop))
 
     def _cooldown(self, label, g, t) -> bool:
         cd = float(self.cfg["events"].get("cooldown_s", 30))
