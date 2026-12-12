@@ -341,7 +341,7 @@ class App:
         srv = self.cfg["server"]
         base = f"http://127.0.0.1:{srv['port']}"
         size = cam.pipe.size
-        sw = min(int(c.get("stream_width") or 1280), size[0])
+        sw = min(int(c.get("stream_width") or size[0]), size[0])
         return {"id": cam.id, "name": cam.name,
                 "kind": "usb" if src.startswith("avf:") else "rtsp" if src.startswith("rtsp") else "http"
                 if src.startswith("http") else "file",

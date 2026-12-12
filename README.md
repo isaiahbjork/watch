@@ -75,7 +75,7 @@ Other sources:
 ```
 
 A USB camera is opened in a mode it supports (default 1920x1080@30; the Razer Kiyo has only that one); ffmpeg drops
-to `camera.fps` (default 8, the live feed rate) and the detection pipeline looks at `camera.detect_fps` of those
+to `camera.fps` (default 30, the camera's max: the live feed rate, no cap; `camera.stream_width` defaults to the full source width) and the detection pipeline looks at `camera.detect_fps` of those
 (default 4). A missing or busy camera is retried every 2-30 s; Watch keeps running. Settings live in `data/config.json` (written by the UI); flags override
 it for the run.
 
@@ -207,7 +207,7 @@ Other robots: implement `watch/robots/base.py` (`dispatch(event)`, optional pose
 
 ## Performance
 
-Measured on an M-series MacBook Pro with a Razer Kiyo at 1920x1080 (ffmpeg drops 30 -> 8 fps; detection looks at
+Measured on an M-series MacBook Pro with a Razer Kiyo at 1920x1080 (earlier defaults: ffmpeg dropped 30 -> 8 fps; detection looks at
 4 of them):
 
 | | Watch process | ffmpeg |
@@ -215,6 +215,7 @@ Measured on an M-series MacBook Pro with a Razer Kiyo at 1920x1080 (ffmpeg drops
 | no stream pulled, no motion (detection only, 4 fps) | ~3 % of one core | ~7 % |
 | no stream pulled, continuous motion | 20-25 % | ~8 % |
 | hub pulling the 1280 px live feed at 8 fps, no motion | ~22 % | ~6 % |
+| hub pulling the full 1920 px feed at 30 fps (today's default) | not measured here; the coordinator saw 31 fps through the hub | |
 
 The live feed costs a resize + JPEG encode per frame; it is only encoded while someone pulls `/video.mjpeg`.
 

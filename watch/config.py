@@ -12,9 +12,9 @@ DEFAULTS: dict = {
     "camera": {
         "name": "Side yard",
         "source": "avf:Razer Kiyo",
-        "fps": 8,  # frames read from the camera (= the live feed rate the hub/app see)
+        "fps": 30,  # frames read from the camera (= the live feed rate the hub/app see); the camera's max, no cap
         "detect_fps": 4,  # frames the detection pipeline looks at; <= 5 keeps the CPU low
-        "stream_width": 1280,  # width of the live feed (/video.mjpeg, /frame.jpg)
+        "stream_width": None,  # width of the live feed (/video.mjpeg, /frame.jpg); None = full source width
         "size": [1920, 1080],  # full-resolution frame size the pipeline works in (calibration pixels refer to it)
         "hfov_deg": None,  # if known, fixes the focal length in the tag solve (much more accurate, see README)
         "warmup_s": 2.0,  # frames ignored after start (auto exposure settling)

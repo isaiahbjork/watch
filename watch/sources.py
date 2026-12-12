@@ -139,7 +139,7 @@ class FfmpegSource(Source):
                 self.proc.kill()
 
 
-def avf_source(device_name: str, fps: float = 5, size=(1920, 1080), mode=(1920, 1080), mode_fps=30) -> FfmpegSource:
+def avf_source(device_name: str, fps: float = 30, size=(1920, 1080), mode=(1920, 1080), mode_fps=30) -> FfmpegSource:
     names = avf_devices()
     if device_name not in names:
         raise RuntimeError(f"AVFoundation device {device_name!r} not found; have {names}")
@@ -150,7 +150,7 @@ def avf_source(device_name: str, fps: float = 5, size=(1920, 1080), mode=(1920, 
     return FfmpegSource(args, tuple(size), fps, f"avf:{device_name}", probe_size=tuple(mode))
 
 
-def url_source(url: str, fps: float = 5, size=(1920, 1080)) -> FfmpegSource:
+def url_source(url: str, fps: float = 30, size=(1920, 1080)) -> FfmpegSource:
     args = []
     if url.startswith(("rtsp://", "rtsps://")):
         args += ["-rtsp_transport", "tcp"]
@@ -160,7 +160,7 @@ def url_source(url: str, fps: float = 5, size=(1920, 1080)) -> FfmpegSource:
 
 
 class FileSource(Source):
-    def __init__(self, path: str, fps: float = 5, realtime: bool = True, loop: bool = False):
+    def __init__(self, path: str, fps: float = 30, realtime: bool = True, loop: bool = False):
         self.cap = cv2.VideoCapture(path)
         if not self.cap.isOpened():
             raise RuntimeError(f"cannot open {path}")
@@ -190,7 +190,7 @@ class FileSource(Source):
 
 
 class FolderSource(Source):
-    def __init__(self, path: str, fps: float = 5, realtime: bool = True, loop: bool = False):
+    def __init__(self, path: str, fps: float = 30, realtime: bool = True, loop: bool = False):
         self.files = sorted(p for p in Path(path).iterdir() if p.suffix.lower() in IMG_EXT)
         if not self.files:
             raise RuntimeError(f"no images in {path}")
@@ -216,7 +216,7 @@ class SynthSource(Source):
     """The synthetic yard with a sprite crossing it, for demos without a camera. Optional `scene` callable
     (i, frame) -> None draws extra things."""
 
-    def __init__(self, fps: float = 5, realtime: bool = True, frames: int | None = None, scene=None):
+    def __init__(self, fps: float = 30, realtime: bool = True, frames: int | None = None, scene=None):
         from .synth import Yard, default_camera
         self.cam = default_camera()
         self.yard = Yard(self.cam)
@@ -236,7 +236,7 @@ class SynthSource(Source):
         return time.monotonic(), f
 
 
-def open_source(spec: str, fps: float = 5, size=(1920, 1080), realtime: bool = True, loop: bool = False) -> Source:
+def open_source(spec: str, fps: float = 30, size=(1920, 1080), realtime: bool = True, loop: bool = False) -> Source:
     if spec.startswith("avf:"):
         return avf_source(spec[4:], fps=fps, size=size)
     if re.match(r"^(rtsps?|https?)://", spec):

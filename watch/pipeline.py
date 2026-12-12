@@ -312,7 +312,8 @@ class Pipeline:
             rest = regions[max_crops - 1:]
             regions = regions[:max_crops - 1] + [(min(r[0] for r in rest), min(r[1] for r in rest),
                                                   max(r[2] for r in rest), max(r[3] for r in rest))]
-        period = 1.0 / max(float(self.cfg["camera"].get("fps", 4)), 0.1)
+        c = self.cfg["camera"]
+        period = 1.0 / max(float(c.get("detect_fps") or c.get("fps", 4)), 0.1)  # the detection frame period
         min_gap = 1.0 / max(float(dcfg.get("max_hz", 2.0)), 0.05)
         if regions and t - self._det_last < min_gap:  # frame time: deterministic for files/tests
             regions = []  # motion still tracked; the detector rests until its next slot
@@ -464,7 +465,7 @@ class Pipeline:
             return
         self._raw_t = now
         W, H = self.size
-        sw = int(self.cfg["camera"].get("stream_width") or 1280)
+        sw = int(self.cfg["camera"].get("stream_width") or W)
         img = redact(frame, self.zones)
         if sw < W:
             img = cv2.resize(img, (sw, int(round(H * sw / W))), interpolation=cv2.INTER_AREA)
