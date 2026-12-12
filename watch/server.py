@@ -209,7 +209,7 @@ class App:
             raise web.HTTPNotFound()
         return web.FileResponse(p)
 
-    EDITABLE = ("zones", "dispatch", "vision", "detector", "tag", "events", "camera")
+    EDITABLE = ("zones", "dispatch", "vision", "detector", "tag", "events")  # never robot URLs or the camera source over HTTP
 
     async def api_config(self, req):
         if req.method == "POST":

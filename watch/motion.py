@@ -1,4 +1,4 @@
-"""Cheap motion gate: OpenCV MOG2 background subtraction on a small grey copy of the frame.
+"""Cheap motion gate: OpenCV MOG2 background subtraction on a small (480 px) colour copy of the frame.
 
 Output: motion regions in full-resolution pixels, merged and padded, so the object detector only runs where
 something moved. Shadows are ignored (MOG2 marks them 127; we keep only 255). Excluded zones are masked out before
@@ -32,8 +32,7 @@ class MotionGate:
         H, W = frame.shape[:2]
         s = self.work_width / W
         small = cv2.resize(frame, (self.work_width, max(1, int(round(H * s)))), interpolation=cv2.INTER_AREA)
-        g = cv2.GaussianBlur(cv2.cvtColor(small, cv2.COLOR_BGR2GRAY), (5, 5), 0)
-        fg = self._bg.apply(g)
+        fg = self._bg.apply(cv2.GaussianBlur(small, (5, 5), 0))  # colour: a red thing on green grass has ~ the same grey
         self._n += 1
         if self._n <= self.warmup:
             return []
