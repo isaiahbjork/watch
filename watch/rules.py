@@ -164,6 +164,8 @@ class Rules:
     def is_active(self, r: dict, now: datetime | None = None) -> bool:
         now = now or self._now()
         frm, until = _parse(r.get("active_from")), _parse(r.get("active_until"))
+        if r.get("enabled") is False:  # switched off by the user (cockpit / app toggle)
+            return False
         return (frm is None or frm <= now) and (until is None or now < until)
 
     def listing(self) -> list[dict]:
@@ -229,6 +231,16 @@ class Rules:
         if self.on_change:
             self.on_change()
         return {**r, "active": self.is_active(r)}
+
+    def set_enabled(self, rid: str, on: bool) -> dict | None:
+        with self._lock:
+            hit = next((r for r in self.rules if r["id"] == rid), None)
+            if hit is not None:
+                hit["enabled"] = bool(on)
+                self._save()
+        if hit is not None and self.on_change:
+            self.on_change()
+        return None if hit is None else {**hit, "active": self.is_active(hit)}
 
     def delete(self, rid: str) -> bool:
         with self._lock:

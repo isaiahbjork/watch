@@ -463,6 +463,9 @@ class App:
                 body = await req.json()
             except ValueError:
                 return web.json_response({"error": "json body"}, status=400)
+            if isinstance(body, dict) and body.get("id") and "enabled" in body:  # on/off toggle: {id, enabled}
+                r = self.rules.set_enabled(str(body["id"]), bool(body["enabled"]))
+                return web.json_response({"rule": r} if r else {"error": "no rule"}, status=200 if r else 404)
             try:
                 r = await asyncio.get_running_loop().run_in_executor(None, self.rules.add, body or {},
                                                                      [self.camera_id()])
