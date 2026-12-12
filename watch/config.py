@@ -1,0 +1,92 @@
+"""Settings: defaults below, overridden by <data>/config.json (written by the UI/API), overridden by CLI flags.
+No secrets live here (the Anthropic key is read from its own file at call time; a hub pairing code, if needed, is
+read from a file path given here)."""
+from __future__ import annotations
+
+import copy
+import json
+import threading
+from pathlib import Path
+
+DEFAULTS: dict = {
+    "camera": {
+        "name": "yard",
+        "source": "avf:Razer Kiyo",
+        "fps": 4,  # pipeline rate; <= 5 keeps the CPU low
+        "size": [1920, 1080],  # full-resolution frame size the pipeline works in (calibration pixels refer to it)
+        "hfov_deg": None,  # if known, fixes the focal length in the tag solve (much more accurate, see README)
+        "warmup_s": 2.0,  # frames ignored after start (auto exposure settling)
+    },
+    "motion": {"work_width": 480, "min_area_frac": 0.0008, "var_threshold": 25},
+    "detector": {
+        "kind": "dfine",  # dfine | motion
+        "min_confidence": 0.45,
+        "threads": 2,
+        "labels": ["person", "dog", "cat", "bird", "bicycle", "car", "motorcycle", "truck", "bear", "horse",
+                   "sheep", "cow", "backpack", "suitcase", "handbag", "sports ball"],
+        "min_hits": 2,  # frames a track must be seen before it becomes an event
+        "min_box_px": 12,
+    },
+    "zones": [],  # see watch/zones.py
+    "calibration": None,  # HomographyCal / PinholeCal dict (watch/geometry.py)
+    "tag": {"id": 0, "size_m": 0.12, "dx": 0.0, "dy": 0.0, "dz": 0.09, "latency_s": 0.15, "max_speed": 0.6,
+            "max_yaw_rate": 0.6},
+    "vision": {"enabled": False, "min_interval_s": 20, "max_per_hour": 30, "cache_s": 600},
+    "events": {"retention_days": 7, "cooldown_s": 30},
+    "robot": {
+        "kind": "heel",
+        "state_url": "",  # hub WS for pose (read-only viewer), e.g. ws://127.0.0.1:8766/ws
+        "dispatch_url": "",  # hub WS for tasks (role "watch"); empty = dispatch off
+        "role": "watch",  # "watch" needs the hub patch (docs/heel-hub.md); "pilot" works on an unpatched hub
+        "code_file": "",  # file holding the hub pairing code, if the hub requires one
+        "ignore_radius_m": 1.0,  # detections this close to the robot's own position are the robot: no event
+    },
+    "dispatch": {
+        "mode": "manual",  # off | manual (button per event) | auto (armed labels)
+        "armed_labels": ["person"],
+        "require_claude": True,  # in auto: only when the Claude check says worth_sending (if vision is on)
+        "cooldown_s": 120,
+    },
+    "server": {"host": "127.0.0.1", "port": 8790},
+}
+
+
+def _merge(a: dict, b: dict) -> dict:
+    out = copy.deepcopy(a)
+    for k, v in (b or {}).items():
+        if isinstance(v, dict) and isinstance(out.get(k), dict):
+            out[k] = _merge(out[k], v)
+        else:
+            out[k] = copy.deepcopy(v)
+    return out
+
+
+class Config:
+    def __init__(self, path: Path, overrides: dict | None = None):
+        self.path = Path(path)
+        self._lock = threading.Lock()
+        saved = json.loads(self.path.read_text()) if self.path.exists() else {}
+        self.data = _merge(_merge(DEFAULTS, saved), overrides or {})
+
+    def __getitem__(self, k):
+        return self.data[k]
+
+    def get(self, k, default=None):
+        return self.data.get(k, default)
+
+    def update(self, patch: dict, save: bool = True) -> dict:
+        with self._lock:
+            self.data = _merge(self.data, patch)
+            # lists/None replace wholesale (zones, calibration)
+            for k in ("zones", "calibration"):
+                if k in patch:
+                    self.data[k] = copy.deepcopy(patch[k])
+            if save:
+                self.save()
+            return self.data
+
+    def save(self):
+        self.path.parent.mkdir(parents=True, exist_ok=True)
+        tmp = self.path.with_suffix(".tmp")
+        tmp.write_text(json.dumps(self.data, indent=2))
+        tmp.replace(self.path)

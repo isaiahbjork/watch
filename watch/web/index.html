@@ -1,0 +1,363 @@
+<!doctype html>
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>Watch</title>
+<style>
+:root {
+  --bg: #f6f6f4; --panel: #ffffff; --ink: #1b1c1e; --muted: #6a6d73; --line: #e2e2de;
+  --accent: #1f6feb; --warn: #b54708; --bad: #c4321c; --ok: #1a7f37; --chip: #eef0f3;
+  --radius: 10px; --gap: 12px; --mono: ui-monospace, SFMono-Regular, Menlo, monospace;
+}
+@media (prefers-color-scheme: dark) {
+  :root { --bg: #111214; --panel: #1a1b1e; --ink: #e8e8e6; --muted: #9a9ca1; --line: #2b2d31;
+          --accent: #4c8dff; --warn: #f0a050; --bad: #ff6b55; --ok: #4ac26b; --chip: #24262a; }
+}
+* { box-sizing: border-box; }
+body { margin: 0; background: var(--bg); color: var(--ink); font: 14px/1.45 system-ui, -apple-system, sans-serif; }
+header { display: flex; align-items: center; gap: 16px; padding: 10px 16px; border-bottom: 1px solid var(--line);
+         background: var(--panel); position: sticky; top: 0; z-index: 2; flex-wrap: wrap; }
+header h1 { font-size: 16px; margin: 0; letter-spacing: .02em; }
+nav { display: flex; gap: 4px; flex-wrap: wrap; }
+nav button { border: 0; background: none; color: var(--muted); padding: 6px 10px; border-radius: 8px; cursor: pointer; font: inherit; }
+nav button.on { background: var(--chip); color: var(--ink); }
+#stat { margin-left: auto; color: var(--muted); font: 12px var(--mono); }
+main { padding: 16px; max-width: 1200px; margin: 0 auto; }
+section { display: none; } section.on { display: block; }
+.card { background: var(--panel); border: 1px solid var(--line); border-radius: var(--radius); padding: 14px; margin-bottom: var(--gap); }
+.row { display: flex; gap: var(--gap); flex-wrap: wrap; align-items: center; }
+.grid2 { display: grid; grid-template-columns: minmax(0, 2fr) minmax(0, 1fr); gap: var(--gap); }
+@media (max-width: 800px) { .grid2 { grid-template-columns: 1fr; } }
+.media { position: relative; width: 100%; background: #000; border-radius: 8px; overflow: hidden; }
+.media img, .media canvas { display: block; width: 100%; height: auto; }
+.media canvas.over { position: absolute; inset: 0; height: 100%; cursor: crosshair; }
+button.b { border: 1px solid var(--line); background: var(--panel); color: var(--ink); padding: 6px 12px; border-radius: 8px; cursor: pointer; font: inherit; }
+button.b.primary { background: var(--accent); border-color: var(--accent); color: #fff; }
+button.b:disabled { opacity: .5; cursor: default; }
+input, select { font: inherit; color: var(--ink); background: var(--panel); border: 1px solid var(--line); border-radius: 6px; padding: 4px 6px; }
+input[type=number] { width: 84px; }
+.muted { color: var(--muted); } .mono { font-family: var(--mono); font-size: 12px; }
+.ok { color: var(--ok); } .bad { color: var(--bad); } .warn { color: var(--warn); }
+.ev { display: grid; grid-template-columns: 160px minmax(0, 1fr); gap: 12px; padding: 10px 0; border-top: 1px solid var(--line); }
+.ev:first-child { border-top: 0; }
+.ev img { width: 160px; border-radius: 6px; display: block; }
+@media (max-width: 500px) { .ev { grid-template-columns: 1fr; } .ev img { width: 100%; } }
+.chip { display: inline-block; background: var(--chip); border-radius: 999px; padding: 1px 8px; font-size: 12px; margin-right: 4px; }
+table { border-collapse: collapse; width: 100%; } td, th { padding: 4px 6px; border-bottom: 1px solid var(--line); text-align: left; }
+h2 { font-size: 15px; margin: 0 0 8px; } h3 { font-size: 13px; margin: 12px 0 6px; color: var(--muted); font-weight: 600; }
+#map { width: 100%; aspect-ratio: 1; background: var(--chip); border-radius: 8px; cursor: crosshair; }
+.log { max-height: 160px; overflow: auto; font: 12px var(--mono); background: var(--chip); border-radius: 6px; padding: 6px; margin-top: 6px; }
+</style>
+</head>
+<body>
+<header>
+  <h1>Watch</h1>
+  <nav id="tabs">
+    <button data-t="live" class="on">Live</button><button data-t="events">Events</button>
+    <button data-t="calib">Calibrate</button><button data-t="zones">Zones</button><button data-t="settings">Settings</button>
+  </nav>
+  <div id="stat">connecting...</div>
+</header>
+<main>
+<section id="live" class="on">
+  <div class="grid2">
+    <div class="card"><div class="media"><img id="stream" alt="live view"></div>
+      <p class="muted">Boxes: detections (orange-blue = the robot, ignored). Dot = foot point used for the ground position. Black = privacy mask.</p></div>
+    <div>
+      <div class="card"><h2>Status</h2><div id="statusbox" class="mono"></div></div>
+      <div class="card"><h2>Latest events</h2><div id="latest"></div></div>
+    </div>
+  </div>
+</section>
+
+<section id="events"><div class="card"><h2>Events</h2><div id="evlist"></div></div></section>
+
+<section id="calib">
+  <div class="card">
+    <h2>Calibration</h2>
+    <div id="calnow" class="mono"></div>
+    <p class="muted">Ground positions come from the bottom-centre of each box, so they are only right for things standing on the ground.</p>
+  </div>
+  <div class="card">
+    <h2>Automatic: robot walk-through (AprilTag on the robot)</h2>
+    <p class="muted">Start, then walk the robot slowly around the camera's view (stop now and then; turns in place help). Covers the area you care about, not a line. Needs the hub pose feed.</p>
+    <div class="row">
+      <button class="b" id="tagStart">Start collecting</button><button class="b" id="tagStop">Stop</button>
+      <button class="b" id="tagSolve">Solve</button><button class="b primary" id="tagApply" disabled>Apply</button>
+      <span id="tagStat" class="mono"></span>
+    </div>
+    <div id="tagRes" class="mono log" style="display:none"></div>
+  </div>
+  <div class="card">
+    <h2>Manual: click 4+ floor points, enter their map coordinates</h2>
+    <div class="grid2">
+      <div><div class="media"><img id="cframe" alt="camera frame"><canvas class="over" id="cover"></canvas></div>
+        <div class="row" style="margin-top:8px"><button class="b" id="cRefresh">Refresh frame</button>
+          <label><input type="checkbox" id="cTest"> Test mode (click shows ground point)</label><span id="cTestOut" class="mono"></span></div></div>
+      <div>
+        <table id="ptab"><thead><tr><th>#</th><th>u, v</th><th>x (m)</th><th>y (m)</th><th></th></tr></thead><tbody></tbody></table>
+        <div class="row" style="margin-top:8px">
+          <select id="cFrame"><option value="M">map frame M</option><option value="odom">odom</option></select>
+          <button class="b primary" id="cSolve">Solve</button><button class="b" id="cClear">Clear</button>
+        </div>
+        <h3>Pick x, y on the robot's map (select a row, then click the map)</h3>
+        <canvas id="map" width="600" height="600"></canvas>
+        <div class="row"><button class="b" id="mapLoad">Load hub map</button><span id="mapInfo" class="mono muted"></span></div>
+      </div>
+    </div>
+  </div>
+</section>
+
+<section id="zones">
+  <div class="card">
+    <h2>Zones</h2>
+    <p class="muted">Exclude = never watched, blacked out in every stored snapshot (neighbour's yard, the street). Include = if any exist, only these are watched.</p>
+    <div class="grid2">
+      <div class="media"><img id="zframe" alt="camera frame"><canvas class="over" id="zover"></canvas></div>
+      <div>
+        <div class="row"><select id="zKind"><option value="exclude">exclude</option><option value="include">include</option></select>
+          <input id="zName" placeholder="name" value="zone"><button class="b" id="zClose">Close polygon</button><button class="b" id="zUndo">Undo point</button></div>
+        <table id="ztab" style="margin-top:8px"><tbody></tbody></table>
+        <div class="row" style="margin-top:8px"><button class="b primary" id="zSave">Save zones</button><button class="b" id="zRefresh">Refresh frame</button></div>
+      </div>
+    </div>
+  </div>
+</section>
+
+<section id="settings">
+  <div class="card">
+    <h2>Robot dispatch</h2>
+    <div class="row"><label>Mode <select id="dMode"><option>off</option><option>manual</option><option>auto</option></select></label>
+      <label>Armed labels <input id="dLabels" size="30"></label>
+      <label><input type="checkbox" id="dClaude"> Auto needs Claude's "worth sending"</label>
+      <label>Cooldown s <input type="number" id="dCool"></label></div>
+    <p class="muted">Manual: a "Send robot" button on each event. Auto: armed labels go out on their own. The robot's agent plans the trip under its own safety rules; Watch never drives it.</p>
+  </div>
+  <div class="card">
+    <h2>Claude check</h2>
+    <div class="row"><label><input type="checkbox" id="vOn"> On (sends event snapshots to the Anthropic API)</label>
+      <label>Min interval s <input type="number" id="vInt"></label><label>Max per hour <input type="number" id="vHour"></label></div>
+  </div>
+  <div class="card">
+    <h2>Detection and privacy</h2>
+    <div class="row"><label>Min confidence <input type="number" step="0.05" id="sConf"></label>
+      <label>Labels <input id="sLabels" size="40"></label><label>Snapshot retention days <input type="number" id="sRet"></label></div>
+    <p class="muted">No recording: live frames are never written. Only event snapshots are kept, for the retention period.</p>
+  </div>
+  <button class="b primary" id="sSave">Save settings</button> <span id="sMsg" class="muted"></span>
+</section>
+</main>
+<script>
+const $ = s => document.querySelector(s);
+const api = (p, o={}) => fetch(p, {headers: {'Content-Type': 'application/json'}, ...o}).then(r => r.json());
+const post = (p, b) => api(p, {method: 'POST', body: JSON.stringify(b)});
+let ST = null, CFG = null, SIZE = [1920, 1080];
+const esc = s => String(s ?? '').replace(/[&<>"]/g, c => ({'&':'&amp;','<':'&lt;','>':'&gt;','"':'&quot;'}[c]));
+
+// tabs
+document.querySelectorAll('#tabs button').forEach(b => b.onclick = () => {
+  document.querySelectorAll('#tabs button').forEach(x => x.classList.toggle('on', x === b));
+  document.querySelectorAll('section').forEach(s => s.classList.toggle('on', s.id === b.dataset.t));
+  const live = b.dataset.t === 'live';
+  $('#stream').src = live ? '/stream.mjpg?' + Date.now() : '';
+  if (b.dataset.t === 'calib') { refreshFrame('#cframe'); renderCal(); }
+  if (b.dataset.t === 'zones') { refreshFrame('#zframe'); }
+  if (b.dataset.t === 'events') loadEvents();
+  if (b.dataset.t === 'settings') loadSettings();
+});
+$('#stream').src = '/stream.mjpg';
+
+// websocket
+function connect() {
+  const ws = new WebSocket((location.protocol === 'https:' ? 'wss://' : 'ws://') + location.host + '/ws');
+  ws.onmessage = e => {
+    const m = JSON.parse(e.data);
+    if (m.t === 'status') { ST = m.status; SIZE = ST.camera.size; renderStatus(); }
+    if (m.t === 'event' || m.t === 'event_update') upsertEvent(m.event);
+  };
+  ws.onclose = () => { $('#stat').textContent = 'disconnected'; setTimeout(connect, 2000); };
+}
+connect();
+
+function renderStatus() {
+  const p = ST.pipeline, r = ST.robot, c = ST.calibration;
+  $('#stat').textContent = `${p.fps} fps · cpu ${p.cpu_pct_watch ?? '-'}% + ffmpeg ${p.cpu_pct_ffmpeg ?? '-'}% · ${ST.camera.running ? 'running' : 'stopped'}`;
+  const rows = [
+    ['source', ST.camera.source], ['detector', ST.detector ?? '(loads on first motion)'],
+    ['frames', p.frames], ['loop ms', p.loop_ms], ['detector ms', p.detector_ms], ['events', p.events],
+    ['calibration', c ? `${c.method} ${c.kind}, ${c.n} pts, ±${c.residual_m ?? '?'} m, frame ${c.frame}` : 'none'],
+    ['robot', r ? (r.state_ok ? `pose ${r.pose ? r.pose.x.toFixed(2)+', '+r.pose.y.toFixed(2)+' ('+r.pose.frame+')' : '-'} · map ${r.map ?? '-'}` : 'hub not connected') : 'none'],
+    ['dispatch', `${ST.dispatch.mode}${r && r.dispatch_url ? '' : ' (no hub dispatch URL)'}`],
+    ['claude check', ST.vision.enabled ? `on · ${ST.vision.calls} calls, ${ST.vision.cached} cached, ${ST.vision.rate_limited} limited${ST.vision.key ? '' : ' · NO KEY'}` : 'off'],
+    ['privacy', `no recording · snapshots kept ${ST.privacy.retention_days} d · ${ST.zones} zones`],
+  ];
+  if (p.error) rows.push(['error', p.error]);
+  $('#statusbox').innerHTML = rows.map(([k, v]) => `<div><span class="muted">${k}</span> ${esc(v)}</div>`).join('');
+  const tc = ST.tag_collect;
+  $('#tagStat').textContent = `${tc.active ? 'collecting' : 'idle'} · ${tc.sightings} sightings`;
+}
+
+// events
+let EVENTS = [];
+function upsertEvent(d) {
+  const i = EVENTS.findIndex(e => e.id === d.id);
+  if (i >= 0) EVENTS[i] = d; else EVENTS.unshift(d);
+  renderEvents();
+}
+function loadEvents() { api('/api/events?limit=100').then(l => { EVENTS = l; renderEvents(); }); }
+function evHtml(e) {
+  const g = e.ground ? `(${e.ground.x.toFixed(1)}, ${e.ground.y.toFixed(1)}) m ${e.ground.frame}` : 'no ground point';
+  const d = e.dispatch;
+  const ds = d ? `<div>robot: <b class="${d.status === 'failed' ? 'bad' : d.status === 'done' ? 'ok' : ''}">${esc(d.status)}</b> ${esc(d.reason || d.result || '')}</div>` +
+    (d.log && d.log.length ? `<div class="log">${d.log.map(l => esc(l.kind + ': ' + (l.text || ''))).join('<br>')}</div>` : '') : '';
+  const v = e.vision ? `<span class="chip">${e.vision.worth_sending ? 'Claude: worth sending' : 'Claude: skip'}${e.vision.source === 'cache' ? ' (cached)' : ''}</span>` : '';
+  const can = ST && ST.dispatch.mode !== 'off' && e.ground;
+  return `<div class="ev"><a href="${e.snapshot}" target="_blank"><img loading="lazy" src="${e.snapshot}" alt=""></a><div>
+    <div><b>${esc(e.description || e.label)}</b></div>
+    <div class="muted mono">${new Date(e.ts * 1000).toLocaleString()} · ${esc(e.camera)} · ${esc(e.label)} ${e.confidence.toFixed(2)} · ${g}</div>
+    <div>${v}</div>${ds}
+    <div class="row" style="margin-top:6px"><button class="b" ${can ? '' : 'disabled'} onclick="sendRobot('${e.id}')">Send robot</button>
+    ${d && ['sent','working'].includes(d.status) ? `<button class="b" onclick="cancelRobot('${e.id}')">Cancel</button>` : ''}</div></div></div>`;
+}
+function renderEvents() {
+  $('#evlist').innerHTML = EVENTS.map(evHtml).join('') || '<p class="muted">No events yet.</p>';
+  $('#latest').innerHTML = EVENTS.slice(0, 3).map(evHtml).join('') || '<p class="muted">No events yet.</p>';
+}
+window.sendRobot = id => post(`/api/events/${id}/dispatch`, {}).then(r => { if (r.status === 'failed') alert(r.reason); });
+window.cancelRobot = id => post(`/api/events/${id}/cancel`, {});
+loadEvents();
+
+// frames + overlays
+function refreshFrame(sel) { const im = $(sel); im.onload = () => drawOverlays(); im.src = '/frame.jpg?' + Date.now(); }
+function canvasFor(img, cv) { cv.width = img.clientWidth; cv.height = img.clientHeight; return cv.getContext('2d'); }
+function toFull(ev, cv) { const r = cv.getBoundingClientRect(); return [(ev.clientX - r.left) / r.width * SIZE[0], (ev.clientY - r.top) / r.height * SIZE[1]]; }
+
+// manual calibration
+let PTS = [], SEL = -1;
+function renderPts() {
+  $('#ptab tbody').innerHTML = PTS.map((p, i) => `<tr style="${i === SEL ? 'background:var(--chip)' : ''}" onclick="selPt(${i})"><td>${i + 1}</td>
+    <td class="mono">${p[0].toFixed(0)}, ${p[1].toFixed(0)}</td>
+    <td><input type="number" step="0.01" value="${p[2] ?? ''}" onchange="setPt(${i},2,this.value)"></td>
+    <td><input type="number" step="0.01" value="${p[3] ?? ''}" onchange="setPt(${i},3,this.value)"></td>
+    <td><button class="b" onclick="delPt(${i});event.stopPropagation()">x</button></td></tr>`).join('');
+  drawOverlays(); drawMap();
+}
+window.selPt = i => { SEL = i; renderPts(); };
+window.setPt = (i, k, v) => { PTS[i][k] = v === '' ? null : parseFloat(v); drawMap(); };
+window.delPt = i => { PTS.splice(i, 1); SEL = -1; renderPts(); };
+$('#cover').onclick = ev => {
+  const [u, v] = toFull(ev, $('#cover'));
+  if ($('#cTest').checked) { post('/api/ground', {u, v}).then(g => $('#cTestOut').textContent = g ? `(${g.x.toFixed(2)}, ${g.y.toFixed(2)}) ${g.frame}` : 'no calibration / above horizon'); return; }
+  PTS.push([u, v, null, null]); SEL = PTS.length - 1; renderPts();
+};
+$('#cRefresh').onclick = () => refreshFrame('#cframe');
+$('#cClear').onclick = () => { PTS = []; SEL = -1; renderPts(); };
+$('#cSolve').onclick = () => {
+  const ok = PTS.filter(p => p[2] != null && p[3] != null);
+  if (ok.length < 4) return alert('need 4 or more points with x and y');
+  post('/api/calibration/manual', {points: ok, frame: $('#cFrame').value, map: MAP && MAP.name}).then(r => { if (!r.ok) alert(r.reason); renderCal(); });
+};
+function renderCal() {
+  api('/api/calibration').then(c => {
+    $('#calnow').innerHTML = c ? `current: ${c.method} (${c.kind}) · ${c.n} ${c.kind === 'pinhole' ? 'sightings' : 'points'} · residual ${c.residual_m ?? 'n/a (4 points)'} m` +
+      (c.residual_px != null ? ` / ${c.residual_px} px` : '') + ` · frame ${c.frame}${c.map_name ? ' (' + esc(c.map_name) + ')' : ''}` +
+      (c.camera_center ? ` · camera at (${c.camera_center.join(', ')}) · HFOV ${c.hfov_deg}°` : '') +
+      ` <button class="b" onclick="fetch('/api/calibration',{method:'DELETE'}).then(renderCal)">Delete</button>` : 'not calibrated: events will have no ground point';
+  });
+}
+function drawOverlays() {
+  const img = $('#cframe');
+  if (img.clientWidth) {
+    const g = canvasFor(img, $('#cover')), sx = img.clientWidth / SIZE[0], sy = img.clientHeight / SIZE[1];
+    PTS.forEach((p, i) => { g.fillStyle = i === SEL ? '#ff3b30' : '#ffd60a'; g.beginPath(); g.arc(p[0] * sx, p[1] * sy, 5, 0, 7); g.fill();
+      g.fillStyle = '#fff'; g.font = '12px system-ui'; g.fillText(i + 1, p[0] * sx + 7, p[1] * sy - 7); });
+  }
+  const zimg = $('#zframe');
+  if (zimg.clientWidth) {
+    const g = canvasFor(zimg, $('#zover')), W = zimg.clientWidth, H = zimg.clientHeight;
+    const poly = (pts, col, close) => { if (!pts.length) return; g.strokeStyle = col; g.fillStyle = col + '33'; g.lineWidth = 2; g.beginPath();
+      pts.forEach((p, i) => i ? g.lineTo(p[0] * W, p[1] * H) : g.moveTo(p[0] * W, p[1] * H)); if (close) { g.closePath(); g.fill(); } g.stroke(); };
+    ZONES.forEach(z => poly(z.points, z.kind === 'exclude' ? '#ff3b30' : '#34c759', true));
+    poly(DRAFT, '#ffd60a', false);
+  }
+}
+window.addEventListener('resize', drawOverlays);
+
+// hub map picker
+let MAP = null, MV = null;
+$('#mapLoad').onclick = () => api('/api/robot/map').then(m => {
+  if (!m.ok) return $('#mapInfo').textContent = m.reason;
+  MAP = m; const xs = m.xy.map(p => p[0]), ys = m.xy.map(p => p[1]);
+  if (m.robot) { xs.push(m.robot[0]); ys.push(m.robot[1]); }
+  const x0 = Math.min(...xs) - 1, x1 = Math.max(...xs) + 1, y0 = Math.min(...ys) - 1, y1 = Math.max(...ys) + 1, s = Math.max(x1 - x0, y1 - y0);
+  MV = {x0, y0, s}; $('#mapInfo').textContent = `${m.name ?? 'unnamed'} · ${m.xy.length} pts · frame M`; drawMap();
+});
+function drawMap() {
+  const cv = $('#map'), g = cv.getContext('2d'); g.clearRect(0, 0, cv.width, cv.height);
+  if (!MAP) return;
+  const W = cv.width, P = ([x, y]) => [(x - MV.x0) / MV.s * W, W - (y - MV.y0) / MV.s * W];
+  g.fillStyle = getComputedStyle(document.body).color; g.globalAlpha = .5;
+  MAP.xy.forEach(p => { const [a, b] = P(p); g.fillRect(a, b, 1.5, 1.5); }); g.globalAlpha = 1;
+  if (MAP.robot) { const [a, b] = P(MAP.robot); g.fillStyle = '#1f6feb'; g.beginPath(); g.arc(a, b, 6, 0, 7); g.fill(); }
+  PTS.forEach((p, i) => { if (p[2] == null) return; const [a, b] = P([p[2], p[3]]); g.fillStyle = i === SEL ? '#ff3b30' : '#ffb000';
+    g.beginPath(); g.arc(a, b, 5, 0, 7); g.fill(); g.fillText(i + 1, a + 7, b - 7); });
+}
+$('#map').onclick = ev => {
+  if (!MAP || SEL < 0) return;
+  const r = ev.target.getBoundingClientRect(), W = r.width;
+  PTS[SEL][2] = +(MV.x0 + (ev.clientX - r.left) / W * MV.s).toFixed(2);
+  PTS[SEL][3] = +(MV.y0 + (W - (ev.clientY - r.top)) / W * MV.s).toFixed(2);
+  renderPts();
+};
+
+// tag calibration
+const tag = a => post('/api/calibration/tag', {action: a});
+$('#tagStart').onclick = () => tag('start').then(r => { if (!r.ok) alert(r.reason); });
+$('#tagStop').onclick = () => tag('stop');
+$('#tagSolve').onclick = () => tag('solve').then(r => {
+  const box = $('#tagRes'); box.style.display = 'block';
+  if (!r.ok) { box.textContent = r.reason; return; }
+  const c = r.calibration;
+  box.innerHTML = `sightings used ${c.n} (dropped ${c.extra.dropped}) · coverage ${c.extra.coverage_m2} m²<br>` +
+    `residual ${c.residual_px} px · ${c.residual_m} m (tag centre on its plane)<br>camera at (${c.camera_center.join(', ')}) · HFOV ${c.hfov_deg}° · latency ${c.extra.latency_s} s · corner order shift ${c.corner_shift}<br>` +
+    `frame ${c.frame}${c.map_name ? ' (' + esc(c.map_name) + ')' : ''}. Apply to use it.`;
+  $('#tagApply').disabled = false;
+});
+$('#tagApply').onclick = () => tag('apply').then(() => { $('#tagApply').disabled = true; renderCal(); });
+
+// zones
+let ZONES = [], DRAFT = [];
+function renderZones() {
+  $('#ztab tbody').innerHTML = ZONES.map((z, i) => `<tr><td>${esc(z.name)}</td><td class="${z.kind === 'exclude' ? 'bad' : 'ok'}">${z.kind}</td><td>${z.points.length} pts</td>
+    <td><button class="b" onclick="ZONES.splice(${i},1);renderZones()">x</button></td></tr>`).join('') || '<tr><td class="muted">No zones: whole frame watched.</td></tr>';
+  drawOverlays();
+}
+window.renderZones = renderZones;
+$('#zover').onclick = ev => { const r = ev.target.getBoundingClientRect(); DRAFT.push([+((ev.clientX - r.left) / r.width).toFixed(4), +((ev.clientY - r.top) / r.height).toFixed(4)]); drawOverlays(); };
+$('#zUndo').onclick = () => { DRAFT.pop(); drawOverlays(); };
+$('#zClose').onclick = () => { if (DRAFT.length < 3) return alert('3 or more points'); ZONES.push({name: $('#zName').value || 'zone', kind: $('#zKind').value, points: DRAFT}); DRAFT = []; renderZones(); };
+$('#zSave').onclick = () => post('/api/config', {zones: ZONES}).then(() => refreshFrame('#zframe'));
+$('#zRefresh').onclick = () => refreshFrame('#zframe');
+
+// settings
+function loadSettings() {
+  api('/api/config').then(c => {
+    CFG = c; ZONES = c.zones || []; renderZones();
+    $('#dMode').value = c.dispatch.mode; $('#dLabels').value = (c.dispatch.armed_labels || []).join(', ');
+    $('#dClaude').checked = c.dispatch.require_claude; $('#dCool').value = c.dispatch.cooldown_s;
+    $('#vOn').checked = c.vision.enabled; $('#vInt').value = c.vision.min_interval_s; $('#vHour').value = c.vision.max_per_hour;
+    $('#sConf').value = c.detector.min_confidence; $('#sLabels').value = (c.detector.labels || []).join(', '); $('#sRet').value = c.events.retention_days;
+  });
+}
+const list = s => s.split(',').map(x => x.trim()).filter(Boolean);
+$('#sSave').onclick = () => post('/api/config', {
+  dispatch: {mode: $('#dMode').value, armed_labels: list($('#dLabels').value), require_claude: $('#dClaude').checked, cooldown_s: +$('#dCool').value},
+  vision: {enabled: $('#vOn').checked, min_interval_s: +$('#vInt').value, max_per_hour: +$('#vHour').value},
+  detector: {min_confidence: +$('#sConf').value, labels: list($('#sLabels').value)},
+  events: {retention_days: +$('#sRet').value},
+}).then(() => { $('#sMsg').textContent = 'saved'; setTimeout(() => $('#sMsg').textContent = '', 2000); });
+loadSettings();
+</script>
+</body>
+</html>

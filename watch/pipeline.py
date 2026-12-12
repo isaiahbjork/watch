@@ -1,0 +1,357 @@
+"""The camera loop: source -> motion gate -> detector on moving regions -> tracker -> events.
+
+Runs in its own thread. Events are handed to `on_event(event_dict, snapshot)` (the server does the Claude check and
+dispatch on its own loop, so a slow API call never stalls the camera).
+"""
+from __future__ import annotations
+
+import logging
+import math
+import subprocess
+import threading
+import time
+
+import cv2
+import numpy as np
+
+from .detector import Box, DFineDetector, MotionOnlyDetector
+from .events import Event
+from .geometry import Pose4, TagMount, TagSample, cal_from_dict, solve_from_tags
+from .motion import MotionGate, crop_for_detector
+from .tags import TagDetector
+from .tracker import Tracker
+from .zones import point_watched, redact, watch_mask
+
+log = logging.getLogger("watch.pipeline")
+
+
+def _cpu_seconds(pid: int) -> float | None:
+    try:
+        out = subprocess.run(["ps", "-o", "time=", "-p", str(pid)], capture_output=True, text=True).stdout.strip()
+    except OSError:
+        return None
+    if not out:
+        return None
+    parts = out.replace("-", ":").split(":")
+    try:
+        secs = 0.0
+        for p in parts:
+            secs = secs * 60 + float(p)
+        return secs
+    except ValueError:
+        return None
+
+
+class TagCollector:
+    """Collects (frame time, tag corners) while active; poses are looked up at solve time so the camera-to-hub
+    latency can be fitted."""
+
+    def __init__(self, cfg: dict):
+        self.cfg = cfg
+        self.det = TagDetector(cfg.get("id", 0))
+        self.active = False
+        self.raw: list[tuple[float, list]] = []  # (t_frame monotonic, corners 4x2)
+        self.seen = 0
+        self.last_t: float | None = None
+        self.last_corners = None
+
+    def start(self):
+        self.active, self.raw, self.seen = True, [], 0
+
+    def stop(self):
+        self.active = False
+
+    def on_frame(self, t, frame, regions):
+        dets = self.det.detect(frame)
+        if not dets:
+            for r in regions:  # small far tags: 2x upscaled crop around each motion region
+                x0, y0, x1, y1 = crop_for_detector(r, (frame.shape[1], frame.shape[0]), min_side=160, pad_frac=0.2)
+                crop = cv2.resize(frame[y0:y1, x0:x1], None, fx=2, fy=2, interpolation=cv2.INTER_CUBIC)
+                d = self.det.detect(crop)
+                if d:
+                    dets = [(i, c / 2 + [x0, y0]) for i, c in d]
+                    break
+        if dets:
+            self.seen += 1
+            self.last_t, self.last_corners = t, dets[0][1]
+            if self.active:
+                self.raw.append((t, dets[0][1].tolist()))
+        return dets
+
+    def samples(self, poses, latency: float):
+        out, rejected = [], {"no_pose": 0, "moving": 0, "frame_mix": 0}
+        frames = set()
+        for t, c in self.raw:
+            p = poses.at(t - latency)
+            if p is None:
+                rejected["no_pose"] += 1
+                continue
+            if p.speed > self.cfg.get("max_speed", 0.6) or p.yaw_rate > self.cfg.get("max_yaw_rate", 0.6):
+                rejected["moving"] += 1
+                continue
+            frames.add((p.frame, p.map_name))
+            out.append(TagSample(c, (p.x, p.y, p.z, p.yaw), p.ground_z, t))
+        return out, rejected, frames
+
+    def solve(self, poses, image_size, f_known=None):
+        mount = TagMount(size=self.cfg.get("size_m", 0.12), dx=self.cfg.get("dx", 0.0), dy=self.cfg.get("dy", 0.0),
+                         dz=self.cfg.get("dz", 0.09))
+        fixed = self.cfg.get("latency_fixed")
+        lats = [float(fixed)] if fixed is not None else [round(0.05 * i, 2) for i in range(0, 11)]
+        best, info = None, []
+        for lat in lats:
+            s, rej, frames = self.samples(poses, lat)
+            if len(frames) > 1:
+                raise ValueError(f"poses span several frames/maps {sorted(frames, key=str)}: restart the collection")
+            if len(s) < 8:
+                info.append({"latency_s": lat, "n": len(s), "rejected": rej})
+                continue
+            frame, map_name = next(iter(frames))
+            cal = solve_from_tags(s, mount, image_size, f_known=f_known, frame=frame, map_name=map_name)
+            info.append({"latency_s": lat, "n": cal.n, "residual_px": cal.residual_px, "residual_m": cal.residual_m})
+            if best is None or cal.residual_px < best.residual_px:
+                best = cal
+                best.extra["latency_s"] = lat
+                best.extra["rejected"] = rej
+        if best is None:
+            raise ValueError(f"not enough usable tag sightings: {info[-1] if info else 'none collected'}")
+        best.extra["latency_scan"] = info
+        return best
+
+
+class Pipeline:
+    def __init__(self, cfg, source_factory, robot=None, on_event=None, detector=None):
+        self.cfg = cfg
+        self.source_factory = source_factory
+        self.robot = robot
+        self.on_event = on_event
+        self._detector = detector
+        self.motion = MotionGate(**{k: v for k, v in cfg["motion"].items()
+                                    if k in ("work_width", "min_area_frac", "var_threshold")})
+        self.tracker = Tracker()
+        self.tags = TagCollector(cfg["tag"])
+        self.cal = cal_from_dict(cfg.get("calibration"))
+        self.size = tuple(cfg["camera"]["size"])
+        self.mask = None
+        self.set_zones(cfg.get("zones") or [])
+        self.running = False
+        self.thread: threading.Thread | None = None
+        self.preview_jpeg: bytes | None = None
+        self.raw_jpeg: bytes | None = None
+        self.preview_wanted = 0  # >0 while someone watches the live view
+        self._preview_cond = threading.Condition()
+        self.stats = {"fps": 0.0, "frames": 0, "loop_ms": 0.0, "detector_ms": None, "detector_runs": 0,
+                      "motion_frac": 0.0, "cpu_pct_watch": None, "cpu_pct_ffmpeg": None, "events": 0,
+                      "source": None, "error": None, "tags_seen": 0, "robot_suppressed": 0}
+        self.last_boxes: list[dict] = []
+        self._recent_events: list[tuple[float, str, float, float]] = []
+
+    # config ----------------------------------------------------------------------------------------------
+    @property
+    def detector(self):
+        if self._detector is None:
+            d = self.cfg["detector"]
+            if d.get("kind") == "motion":
+                self._detector = MotionOnlyDetector()
+            else:
+                self._detector = DFineDetector(min_confidence=d.get("min_confidence", 0.45),
+                                               threads=d.get("threads", 2), labels=d.get("labels"))
+        return self._detector
+
+    def set_zones(self, zones):
+        self.zones = zones
+        self.mask = watch_mask(zones, self.size)
+        self.motion.set_mask(self.mask)
+
+    def set_calibration(self, cal):
+        self.cal = cal
+
+    def ground_of(self, u, v) -> dict | None:
+        if self.cal is None:
+            return None
+        g = self.cal.pixel_to_ground(u, v)
+        if g is None:
+            return None
+        return {"x": round(g[0], 3), "y": round(g[1], 3), "frame": self.cal.frame, "map": self.cal.map_name}
+
+    # loop ------------------------------------------------------------------------------------------------
+    def start(self):
+        self.running = True
+        self.thread = threading.Thread(target=self._run, name="watch-pipeline", daemon=True)
+        self.thread.start()
+
+    def stop(self):
+        self.running = False
+        if self.thread:
+            self.thread.join(timeout=5)
+
+    def _run(self):
+        try:
+            src = self.source_factory()
+        except Exception as e:
+            self.stats["error"] = f"source: {e}"
+            log.error("source failed: %s", e)
+            self.running = False
+            return
+        self.stats["source"] = src.name
+        warm_until = time.monotonic() + float(self.cfg["camera"].get("warmup_s", 0) or 0)
+        n0, t0 = 0, time.monotonic()
+        cpu0, ffcpu0 = time.process_time(), None
+        ffpid = getattr(getattr(src, "proc", None), "pid", None)
+        try:
+            while self.running:
+                r = src.read()
+                if r is None:
+                    break
+                t, frame = r
+                if (frame.shape[1], frame.shape[0]) != self.size:
+                    frame = cv2.resize(frame, self.size, interpolation=cv2.INTER_AREA)
+                if t < warm_until:
+                    continue
+                tl = time.monotonic()
+                self.process(t, frame)
+                self.stats["loop_ms"] = round((time.monotonic() - tl) * 1e3, 1)
+                self.stats["frames"] += 1
+                n0 += 1
+                dt = time.monotonic() - t0
+                if dt >= 5.0:
+                    self.stats["fps"] = round(n0 / dt, 2)
+                    cpu1 = time.process_time()
+                    self.stats["cpu_pct_watch"] = round(100 * (cpu1 - cpu0) / dt, 1)
+                    if ffpid:
+                        c = _cpu_seconds(ffpid)
+                        if c is not None and ffcpu0 is not None:
+                            self.stats["cpu_pct_ffmpeg"] = round(100 * (c - ffcpu0) / dt, 1)
+                        ffcpu0 = c
+                    cpu0, n0, t0 = cpu1, 0, time.monotonic()
+        except Exception as e:
+            log.exception("pipeline crashed")
+            self.stats["error"] = f"pipeline: {type(e).__name__}: {e}"
+        finally:
+            src.close()
+            self.running = False
+
+    def process(self, t: float, frame: np.ndarray) -> list[dict]:
+        """One frame. Returns the events raised (also handed to on_event)."""
+        W, H = self.size
+        regions = self.motion.regions(frame)
+        self.stats["motion_frac"] = round(self.motion.last_changed_frac, 4)
+        tags = self.tags.on_frame(t, frame, regions) if self.tags.active else []
+        self.stats["tags_seen"] = self.tags.seen
+        boxes: list[Box] = []
+        dcfg = self.cfg["detector"]
+        for r in regions:
+            if isinstance(self.detector, MotionOnlyDetector):
+                boxes.append(Box("motion", 0.5, *r))
+                continue
+            x0, y0, x1, y1 = crop_for_detector(r, (W, H))
+            for b in self.detector.detect(frame[y0:y1, x0:x1]):
+                boxes.append(b.shifted(x0, y0))
+            self.stats["detector_ms"] = round(self.detector.last_ms or 0, 1)
+            self.stats["detector_runs"] += 1
+        # one object seen from two overlapping crops: keep the stronger box
+        boxes.sort(key=lambda b: -b.confidence)
+        uniq: list[Box] = []
+        from .detector import iou
+        for b in boxes:
+            if (b.x1 - b.x0) < dcfg.get("min_box_px", 12) or (b.y1 - b.y0) < dcfg.get("min_box_px", 12):
+                continue
+            if not point_watched(self.mask, *b.foot):
+                continue
+            if any(o.label == b.label and iou(o, b) > 0.5 for o in uniq):
+                continue
+            uniq.append(b)
+        tracks = self.tracker.update(uniq, t)
+        robot_xy = self._robot_xy()
+        events, shown = [], []
+        for tr in tracks:
+            b = tr.box
+            g = self.ground_of(*b.foot)
+            is_robot = False
+            if g and robot_xy and g["frame"] == robot_xy[2]:
+                is_robot = math.hypot(g["x"] - robot_xy[0], g["y"] - robot_xy[1]) <= \
+                    (self.robot and self.cfg["robot"].get("ignore_radius_m", 1.0))
+            shown.append({"label": tr.label, "conf": round(b.confidence, 2), "box": b.as_list(), "track": tr.id,
+                          "ground": g, "robot": is_robot})
+            if is_robot:
+                if not tr.evented:
+                    self.stats["robot_suppressed"] += 1
+                tr.evented = True  # the robot itself: never an event
+                continue
+            if tr.evented or tr.hits < dcfg.get("min_hits", 2):
+                continue
+            tr.evented = True
+            if self._cooldown(tr.label, g, t):
+                continue
+            ev = Event(camera=self.cfg["camera"]["name"], label=tr.label, confidence=round(tr.best_conf, 3),
+                       box=b.as_list(), foot=[round(b.foot[0], 1), round(b.foot[1], 1)], ground=g, track=tr.id,
+                       description=f"{tr.label} (detector)")
+            snap = redact(frame, self.zones)
+            self.stats["events"] += 1
+            d = ev.to_dict()
+            events.append(d)
+            if self.on_event:
+                self.on_event(ev, snap)
+        self.last_boxes = shown
+        self._render(frame, regions, shown, tags)
+        return events
+
+    def _cooldown(self, label, g, t) -> bool:
+        cd = float(self.cfg["events"].get("cooldown_s", 30))
+        self._recent_events = [e for e in self._recent_events if t - e[0] <= cd]
+        for et, el, ex, ey in self._recent_events:
+            if el == label and (g is None or ex is None or math.hypot(g["x"] - ex, g["y"] - ey) < 1.5):
+                return True
+        self._recent_events.append((t, label, g["x"] if g else None, g["y"] if g else None))
+        return False
+
+    def _robot_xy(self):
+        if not self.robot:
+            return None
+        p = self.robot.poses.latest()
+        if p is None or time.monotonic() - p.t > 1.0:
+            return None
+        return p.x, p.y, p.frame
+
+    # preview ---------------------------------------------------------------------------------------------
+    def _render(self, frame, regions, shown, tags):
+        if self.preview_wanted <= 0 and self.raw_jpeg is not None:
+            return
+        W, H = self.size
+        s = 960 / W
+        img = cv2.resize(redact(frame, self.zones), (960, int(H * s)), interpolation=cv2.INTER_AREA)
+        self.raw_jpeg = cv2.imencode(".jpg", img, [cv2.IMWRITE_JPEG_QUALITY, 80])[1].tobytes()
+        if self.preview_wanted <= 0:
+            return
+        for z in self.zones:
+            pts = np.array([[p[0] * 960, p[1] * H * s] for p in z.get("points", [])], np.int32)
+            if len(pts) >= 3:
+                cv2.polylines(img, [pts], True, (0, 0, 255) if z.get("kind") == "exclude" else (0, 200, 0), 1)
+        for r in regions:
+            cv2.rectangle(img, (int(r[0] * s), int(r[1] * s)), (int(r[2] * s), int(r[3] * s)), (120, 120, 120), 1)
+        for d in shown:
+            x0, y0, x1, y1 = [int(v * s) for v in d["box"]]
+            col = (255, 160, 0) if d["robot"] else (0, 220, 255)
+            cv2.rectangle(img, (x0, y0), (x1, y1), col, 2)
+            txt = f"{'robot' if d['robot'] else d['label']} {d['conf']:.2f}"
+            if d["ground"]:
+                txt += f" ({d['ground']['x']:.1f},{d['ground']['y']:.1f})"
+            cv2.putText(img, txt, (x0, max(12, y0 - 4)), cv2.FONT_HERSHEY_SIMPLEX, 0.45, col, 1, cv2.LINE_AA)
+            cv2.circle(img, (int((x0 + x1) / 2), y1), 3, col, -1)
+        for _, c in tags:
+            cv2.polylines(img, [np.round(np.asarray(c) * s).astype(np.int32)], True, (255, 0, 255), 2)
+        if self.robot and self.cal is not None:
+            p = self._robot_xy()
+            if p and p[2] == self.cal.frame:
+                px = self.cal.ground_to_pixel(p[0], p[1])
+                if px and 0 <= px[0] < W and 0 <= px[1] < H:
+                    cv2.drawMarker(img, (int(px[0] * s), int(px[1] * s)), (255, 160, 0), cv2.MARKER_CROSS, 16, 2)
+        jpg = cv2.imencode(".jpg", img, [cv2.IMWRITE_JPEG_QUALITY, 75])[1].tobytes()
+        with self._preview_cond:
+            self.preview_jpeg = jpg
+            self._preview_cond.notify_all()
+
+    def wait_preview(self, timeout=2.0) -> bytes | None:
+        with self._preview_cond:
+            self._preview_cond.wait(timeout)
+            return self.preview_jpeg
