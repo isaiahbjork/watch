@@ -156,6 +156,9 @@ class HeelAdapter(RobotAdapter):
 
     # dispatch --------------------------------------------------------------------------------------------
     def _code(self) -> str | None:
+        import os
+        if os.environ.get("WATCH_HUB_CODE"):  # set by the hub when it runs Watch (never on the command line)
+            return os.environ["WATCH_HUB_CODE"].strip() or None
         if not self.code_file:
             return None
         try:
@@ -185,9 +188,10 @@ class HeelAdapter(RobotAdapter):
         self.ack = ack
         if not ack or ack.get("role") != self.role:
             await ws.close()
-            raise RuntimeError(f"hub gave role {ack and ack.get('role')!r}, not {self.role!r}"
-                               + (" (old hub without the Watch patch? see docs/heel-hub.md)" if self.role == "watch" else
-                                  " (pairing code?)"))
+            why = (" (the hub needs its pairing code: WATCH_HUB_CODE or robot.code_file)" if ack and
+                   ack.get("code_required") and ack.get("code_ok") is not True else
+                   " (old hub without the Watch patch? see docs/heel-hub.md)" if self.role == "watch" else "")
+            raise RuntimeError(f"hub gave role {ack and ack.get('role')!r}, not {self.role!r}{why}")
         self._dws = ws
         self._tasks.append(asyncio.create_task(self._dispatch_reader(ws)))
         return ws
