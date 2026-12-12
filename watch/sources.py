@@ -244,7 +244,19 @@ def open_source(spec: str, fps: float = 5, size=(1920, 1080), realtime: bool = T
     if spec.startswith("dir:"):
         return FolderSource(spec[4:], fps=fps, realtime=realtime, loop=loop)
     if spec.startswith("synth:"):
-        return SynthSource(fps=fps, realtime=realtime)
+        scene = None
+        if spec == "synth:cat":  # a CC0 cat photo walking across the yard every ~12 s (rule / dispatch demos)
+            from pathlib import Path as _P
+            from .synth import default_camera, paste_on_ground
+            cat = cv2.imread(str(_P(__file__).resolve().parents[1] / "tests" / "fixtures" / "chelsea.png"))
+            cam = default_camera()
+            n = max(1, int(12 * fps))
+
+            def scene(i, f):
+                k = i % n
+                if cat is not None and k < n * 0.6:
+                    paste_on_ground(f, cam, cat, 3.5 + 5.0 * k / (n * 0.6), 2.5, 0.45)
+        return SynthSource(fps=fps, realtime=realtime, scene=scene)
     path = spec[5:] if spec.startswith("file:") else spec
     if os.path.isdir(path):
         return FolderSource(path, fps=fps, realtime=realtime, loop=loop)

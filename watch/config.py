@@ -10,7 +10,7 @@ from pathlib import Path
 
 DEFAULTS: dict = {
     "camera": {
-        "name": "yard",
+        "name": "Side yard",
         "source": "avf:Razer Kiyo",
         "fps": 8,  # frames read from the camera (= the live feed rate the hub/app see)
         "detect_fps": 4,  # frames the detection pipeline looks at; <= 5 keeps the CPU low
