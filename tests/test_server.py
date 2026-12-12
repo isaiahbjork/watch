@@ -113,3 +113,26 @@ def test_pipeline_runs_from_synth_source(tmp_path):
             r = await cl.get("/frame.jpg")
             assert r.status == 200 and (await r.read())[:2] == b"\xff\xd8"
     run(go())
+
+
+def test_hub_camera_contract_shapes(tmp_path):
+    async def go():
+        app, store = make(tmp_path, camera={"warmup_s": 0, "name": "Side Yard"})
+        async with TestClient(TestServer(app.make_app())) as cl:
+            info = app.camera_info()
+            assert info["id"] == "watch-side-yard" and info["source_url"].endswith("/video.mjpeg")
+            assert info["events_url"].endswith("/hub/events") and info["calibrated"] is False
+            ws = await cl.ws_connect("/hub/events")
+            await asyncio.sleep(0.05)
+            ev = Event("Side Yard", "cat", 0.8, [960, 540, 1056, 648], [1008, 648], {"x": 1.0, "y": 2.0, "frame": "M", "map": None})
+            app._on_event_thread(ev, np.zeros((20, 20, 3), np.uint8))
+            m = await ws.receive_json(timeout=3)
+            assert m["t"] == "camera_event" and m["camera"] == "watch-side-yard" and m["id"] == ev.id
+            assert m["box"] == [0.5, 0.5, 0.05, 0.1] and m["ground"] == {"x": 1.0, "y": 2.0, "frame": "M"}
+            assert m["snapshot"] == f"/cameras/watch-side-yard/events/{ev.id}.jpg"
+            await ws.close()
+            r = await cl.get("/video.mjpeg")
+            chunk = await r.content.readexactly(64)
+            assert chunk.startswith(b"--frame") and b"image/jpeg" in chunk
+            r.close()
+    run(go())

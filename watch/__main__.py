@@ -34,6 +34,8 @@ def main(argv=None):
     p.add_argument("--hub-dispatch", help="Heel hub WS for tasks (role watch); omit = dispatch off")
     p.add_argument("--hub-role", choices=("watch", "pilot"))
     p.add_argument("--hub-code-file", help="file with the hub pairing code")
+    p.add_argument("--hub-register", action="store_true",
+                   help="register this camera with the hub (POST /cameras/register) so Heel's app shows it")
     p.add_argument("--vision", choices=("on", "off"), help="Claude check on events (sends snapshots to the API)")
     p.add_argument("--no-robot", action="store_true")
     p.add_argument("--list-devices", action="store_true", help="list AVFoundation cameras and exit")
@@ -63,6 +65,8 @@ def main(argv=None):
         o["robot"]["role"] = a.hub_role
     if a.hub_code_file:
         o["robot"]["code_file"] = a.hub_code_file
+    if a.hub_register:
+        o["robot"]["register_camera"] = True
     if a.vision:
         o["vision"]["enabled"] = a.vision == "on"
     data = Path(a.data)

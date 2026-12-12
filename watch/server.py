@@ -3,6 +3,8 @@
     GET  /                         UI (live view, events, calibration, zones, settings)
     GET  /stream.mjpg              live view with boxes (only rendered while someone watches)
     GET  /frame.jpg                latest frame, 960 px wide, exclude zones blacked out (for calibration clicks)
+    GET  /video.mjpeg              the same frames as a stream, no boxes (what a robot hub shows its users)
+    WS   /hub/events               events in the hub's camera_event shape (brief "External cameras" v1)
     GET  /api/status               pipeline, robot, vision, calibration summary
     GET  /api/events?limit=        newest first
     GET  /api/events/{id}
@@ -39,6 +41,7 @@ class App:
         self.cfg, self.pipe, self.store, self.robot = cfg, pipeline, store, robot
         self.judge = judge or ClaudeJudge(**cfg["vision"])
         self.ws: set[web.WebSocketResponse] = set()
+        self.hub_ws: set[web.WebSocketResponse] = set()
         self.loop: asyncio.AbstractEventLoop | None = None
         self.pending_cal = None
         self._last_auto: dict[str, float] = {}
@@ -111,6 +114,13 @@ class App:
         return res
 
     async def _broadcast(self, m):
+        if m.get("t") in ("event", "event_update") and self.hub_ws:
+            hs = json.dumps(self.hub_event(m["event"]))
+            for ws in list(self.hub_ws):
+                try:
+                    await ws.send_str(hs)
+                except Exception:
+                    self.hub_ws.discard(ws)
         s = json.dumps(m)
         for ws in list(self.ws):
             try:
@@ -173,6 +183,66 @@ class App:
         finally:
             self.pipe.preview_wanted -= 1
         return resp
+
+    async def video(self, req):
+        """Redacted frames without boxes, multipart JPEG (the hub's /cameras/{id}/video.mjpeg pulls this)."""
+        resp = web.StreamResponse(headers={"Content-Type": "multipart/x-mixed-replace; boundary=frame",
+                                           "Cache-Control": "no-cache"})
+        await resp.prepare(req)
+        self.pipe.raw_wanted += 1
+        loop = asyncio.get_running_loop()
+        try:
+            while True:
+                jpg = await loop.run_in_executor(None, self.pipe.wait_preview, 2.0, True)
+                if jpg is None:
+                    await asyncio.sleep(0.2)
+                    continue
+                await resp.write(b"--frame\r\nContent-Type: image/jpeg\r\nContent-Length: " +
+                                 str(len(jpg)).encode() + b"\r\n\r\n" + jpg + b"\r\n")
+        except (ConnectionResetError, asyncio.CancelledError):
+            pass
+        finally:
+            self.pipe.raw_wanted -= 1
+        return resp
+
+    # hub camera contract (brief "External cameras" v1) --------------------------------------------------
+    def camera_id(self) -> str:
+        return "watch-" + "".join(ch if ch.isalnum() else "-" for ch in self.cfg["camera"]["name"].lower())
+
+    def camera_info(self) -> dict:
+        src = str(self.cfg["camera"]["source"])
+        srv = self.cfg["server"]
+        base = f"http://127.0.0.1:{srv['port']}"
+        return {"id": self.camera_id(), "name": self.cfg["camera"]["name"],
+                "kind": "usb" if src.startswith("avf:") else "rtsp" if src.startswith("rtsp") else "http"
+                if src.startswith("http") else "file",
+                "source_url": base + "/video.mjpeg", "w": 960, "h": int(960 * self.pipe.size[1] / self.pipe.size[0]),
+                "fps": self.cfg["camera"]["fps"], "calibrated": self.pipe.cal is not None,
+                "events_url": f"ws://127.0.0.1:{srv['port']}/hub/events"}
+
+    def hub_event(self, d) -> dict:
+        """An event in the hub's camera_event shape: box [x, y, w, h] as 0..1 of the frame."""
+        W, H = self.pipe.size
+        x0, y0, x1, y1 = d["box"]
+        g = d.get("ground")
+        return {"t": "camera_event", "camera": self.camera_id(), "id": d["id"], "ts": d["ts"], "label": d["label"],
+                "description": d.get("description"),
+                "box": [round(x0 / W, 4), round(y0 / H, 4), round((x1 - x0) / W, 4), round((y1 - y0) / H, 4)],
+                "ground": None if not g else {"x": g["x"], "y": g["y"], "frame": g.get("frame", "M")},
+                "snapshot": f"/cameras/{self.camera_id()}/events/{d['id']}.jpg",
+                "source_snapshot": d["snapshot"], "vision": d.get("vision"), "dispatch": d.get("dispatch")}
+
+    async def hub_events_ws(self, req):
+        """Events for the hub (contract camera_event), newest state of each event on every change."""
+        ws = web.WebSocketResponse(heartbeat=20)
+        await ws.prepare(req)
+        self.hub_ws.add(ws)
+        try:
+            async for _ in ws:
+                pass
+        finally:
+            self.hub_ws.discard(ws)
+        return ws
 
     async def frame(self, req):
         if self.pipe.raw_jpeg is None:
@@ -327,6 +397,8 @@ class App:
         r.add_get("/", self.index)
         r.add_get("/stream.mjpg", self.stream)
         r.add_get("/frame.jpg", self.frame)
+        r.add_get("/video.mjpeg", self.video)
+        r.add_get("/hub/events", self.hub_events_ws)
         r.add_get("/api/status", self.api_status)
         r.add_get("/api/events", self.api_events)
         r.add_get("/api/events/{id}", self.api_event)
@@ -346,13 +418,17 @@ class App:
             self.loop = asyncio.get_running_loop()
             if self.robot:
                 await self.robot.start()
-            app["bg"] = [asyncio.create_task(self._status_loop()), asyncio.create_task(self._prune_loop())]
+            self._bg = [asyncio.create_task(self._status_loop()), asyncio.create_task(self._prune_loop())]
+            if self.robot and hasattr(self.robot, "register_loop") and self.cfg["robot"].get("register_camera"):
+                self._bg.append(asyncio.create_task(self.robot.register_loop(self.camera_info)))
             self.pipe.start()
 
         async def on_cleanup(app):
             self.pipe.stop()
-            for t in app.get("bg", []):
+            for t in getattr(self, "_bg", []):
                 t.cancel()
+            if self.robot and hasattr(self.robot, "unregister") and self.cfg["robot"].get("register_camera"):
+                await self.robot.unregister(self.camera_id())
             if self.robot:
                 await self.robot.stop()
 

@@ -92,7 +92,9 @@ class HeelAdapter(RobotAdapter):
                                                 "frame": p.frame, "speed": round(p.speed, 2)},
                 "map": self.map_name, "T_M_odom": None if self.T_M_odom is None else vars(self.T_M_odom),
                 "dispatch_role": None if self.ack is None else self.ack.get("role"),
-                "agent": self.agent, "last_error": self.last_error}
+                "agent": self.agent, "last_error": self.last_error,
+                "camera_registered": getattr(self, "registered", None),
+                "register_status": getattr(self, "register_status", None)}
 
     # pose feed -------------------------------------------------------------------------------------------
     def on_state(self, m: dict, t_local: float | None = None) -> RobotPose | None:
@@ -259,6 +261,39 @@ class HeelAdapter(RobotAdapter):
             self.last_error = f"dispatch: {e}"
             return {"status": "failed", "robot": self.name, "task_id": tid, "reason": str(e)[:200]}
         return dict(d)
+
+    # camera registration (brief "External cameras" v1) ----------------------------------------------------
+    def _http_base(self) -> str | None:
+        url = self.state_url or self.dispatch_url
+        if not url:
+            return None
+        return url.replace("ws://", "http://").replace("wss://", "https://").rsplit("/ws", 1)[0]
+
+    async def register_loop(self, info_fn, every_s: float = 30.0):
+        """POST /cameras/register every `every_s` (the hub forgets cameras on restart). A hub without the endpoint
+        (404/405) is noted once in status and retried at the same slow rate."""
+        base = self._http_base()
+        while base:
+            try:
+                async with self._session.post(base + "/cameras/register", json=info_fn(),
+                                              timeout=aiohttp.ClientTimeout(total=5)) as r:
+                    self.registered = r.status < 300
+                    self.register_status = r.status
+            except asyncio.CancelledError:
+                raise
+            except Exception as e:
+                self.registered, self.register_status = False, type(e).__name__
+            await asyncio.sleep(every_s)
+
+    async def unregister(self, cam_id: str):
+        base = self._http_base()
+        if not base or not getattr(self, "registered", False) or self._session is None or self._session.closed:
+            return
+        try:
+            async with self._session.delete(f"{base}/cameras/{cam_id}", timeout=aiohttp.ClientTimeout(total=3)):
+                pass
+        except Exception:
+            pass
 
     async def cancel(self, event: dict) -> dict:
         tid = f"w-{event['id']}"

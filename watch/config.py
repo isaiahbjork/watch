@@ -40,6 +40,7 @@ DEFAULTS: dict = {
         "role": "watch",  # "watch" needs the hub patch (docs/heel-hub.md); "pilot" works on an unpatched hub
         "code_file": "",  # file holding the hub pairing code, if the hub requires one
         "ignore_radius_m": 1.0,  # detections this close to the robot's own position are the robot: no event
+        "register_camera": False,  # POST /cameras/register to the hub (loopback) so its app/cockpit show this camera
     },
     "dispatch": {
         "mode": "manual",  # off | manual (button per event) | auto (armed labels)

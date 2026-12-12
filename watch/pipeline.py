@@ -138,7 +138,9 @@ class Pipeline:
         self.thread: threading.Thread | None = None
         self.preview_jpeg: bytes | None = None
         self.raw_jpeg: bytes | None = None
-        self.preview_wanted = 0  # >0 while someone watches the live view
+        self.preview_wanted = 0  # >0 while someone watches the live view (boxes)
+        self.raw_wanted = 0  # >0 while someone pulls /video.mjpeg (no boxes)
+        self._raw_t = 0.0
         self._preview_cond = threading.Condition()
         self.stats = {"fps": 0.0, "frames": 0, "loop_ms": 0.0, "detector_ms": None, "detector_runs": 0,
                       "motion_frac": 0.0, "cpu_pct_watch": None, "cpu_pct_ffmpeg": None, "events": 0,
@@ -315,12 +317,20 @@ class Pipeline:
 
     # preview ---------------------------------------------------------------------------------------------
     def _render(self, frame, regions, shown, tags):
-        if self.preview_wanted <= 0 and self.raw_jpeg is not None:
+        # raw = redacted, no boxes (calibration clicks, the hub's camera feed); rendered at most 1/s when nobody streams
+        now = time.monotonic()
+        want_raw = self.raw_wanted > 0 or self.raw_jpeg is None or now - self._raw_t >= 1.0
+        if self.preview_wanted <= 0 and not want_raw:
             return
         W, H = self.size
         s = 960 / W
         img = cv2.resize(redact(frame, self.zones), (960, int(H * s)), interpolation=cv2.INTER_AREA)
-        self.raw_jpeg = cv2.imencode(".jpg", img, [cv2.IMWRITE_JPEG_QUALITY, 80])[1].tobytes()
+        if want_raw:
+            self._raw_t = now
+            raw = cv2.imencode(".jpg", img, [cv2.IMWRITE_JPEG_QUALITY, 80])[1].tobytes()
+            with self._preview_cond:
+                self.raw_jpeg = raw
+                self._preview_cond.notify_all()
         if self.preview_wanted <= 0:
             return
         for z in self.zones:
@@ -351,7 +361,7 @@ class Pipeline:
             self.preview_jpeg = jpg
             self._preview_cond.notify_all()
 
-    def wait_preview(self, timeout=2.0) -> bytes | None:
+    def wait_preview(self, timeout=2.0, raw=False) -> bytes | None:
         with self._preview_cond:
             self._preview_cond.wait(timeout)
-            return self.preview_jpeg
+            return self.raw_jpeg if raw else self.preview_jpeg
