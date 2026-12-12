@@ -74,13 +74,23 @@ Other sources:
 .venv/bin/python -m watch --source synth: --detector motion   # no camera at all
 ```
 
-A USB camera is opened in a mode it supports (default 1920x1080@30; the Razer Kiyo has only that one) and ffmpeg
-drops to the pipeline rate (default 4 fps). Settings live in `data/config.json` (written by the UI); flags override
+A USB camera is opened in a mode it supports (default 1920x1080@30; the Razer Kiyo has only that one); ffmpeg drops
+to `camera.fps` (default 8, the live feed rate) and the detection pipeline looks at `camera.detect_fps` of those
+(default 4). A missing or busy camera is retried every 2-30 s; Watch keeps running. Settings live in `data/config.json` (written by the UI); flags override
 it for the run.
 
 ### With Heel (Unitree Go2)
 
+Heel's hub starts Watch itself when Watch is installed at `~/watch` (or `GO2HUB_WATCH_DIR`) with its `.venv`:
+nothing else to run. The hub then lists the camera (`GET /cameras`, `state.cameras`), proxies its live feed to the
+cockpit and the iPhone app (`/cameras/<id>/video.mjpeg`, downscaled and rate-capped per client), relays its events
+(`camera_event`) and pins them on the LiDAR map. Watch listens on loopback only (hub port + 24, e.g. 8790). First
+install of the side-yard camera: [docs/side-yard.md](docs/side-yard.md).
+
+By hand:
+
 ```sh
+.venv/bin/python -m watch --hub http://127.0.0.1:8766     # pose feed + register the camera with the hub
 # pose only (read-only viewer): calibration + "don't alert on the dog itself"
 .venv/bin/python -m watch --hub-state ws://127.0.0.1:8766/ws
 # plus dispatch (the hub needs the role "watch" change, see docs/heel-hub.md)
@@ -197,12 +207,16 @@ Other robots: implement `watch/robots/base.py` (`dispatch(event)`, optional pose
 
 ## Performance
 
-Measured on an M-series MacBook Pro with a Razer Kiyo at 1920x1080, pipeline at 4 fps:
+Measured on an M-series MacBook Pro with a Razer Kiyo at 1920x1080 (ffmpeg drops 30 -> 8 fps; detection looks at
+4 of them):
 
 | | Watch process | ffmpeg |
 |---|---|---|
-| idle (no motion) | ~3 % of one core | ~7 % |
-| continuous motion (someone moving the camera) | 20-25 % | ~8 % |
+| no stream pulled, no motion (detection only, 4 fps) | ~3 % of one core | ~7 % |
+| no stream pulled, continuous motion | 20-25 % | ~8 % |
+| hub pulling the 1280 px live feed at 8 fps, no motion | ~22 % | ~6 % |
+
+The live feed costs a resize + JPEG encode per frame; it is only encoded while someone pulls `/video.mjpeg`.
 
 D-FINE-N takes ~77 ms per crop with 2 threads, ~122 ms with 1. The CPU budget: the motion gate runs every frame; the
 detector runs at most 2 times a second (`detector.max_hz`), on one crop (`detector.max_crops`), one thread, and skips
@@ -214,11 +228,13 @@ per hour, similar events within 10 minutes reuse the cached answer.
 ## Tests
 
 ```sh
-.venv/bin/python -m pytest -q             # 27 tests, ~15 s; the detector tests download the weights once
+.venv/bin/python -m pytest -q             # 28 tests, ~15 s; the detector tests download the weights once
 .venv/bin/python tools/eval_calib.py      # synthetic calibration benchmark (JSON line)
 # against a Heel hub YOU started in sim mode on a free port (never a live hub):
 .venv/bin/python tools/hub_smoke.py --hub ws://127.0.0.1:8791/ws
 .venv/bin/python tools/sim_calib_e2e.py --hub ws://127.0.0.1:8791/ws --tag 0.18
+.venv/bin/python tools/fake_camera.py --hub http://127.0.0.1:8791        # a synthetic camera + events for UI work
+.venv/bin/python tools/shot.py "http://127.0.0.1:8791/?cam=test-yard" out.png --dark   # live-page screenshot
 ```
 
 All test imagery is generated, except one CC0 cat photo (`tests/fixtures/README.md`). No people.
@@ -226,7 +242,10 @@ All test imagery is generated, except one CC0 cat photo (`tests/fixtures/README.
 ## Limits and UNVERIFIED
 
 - Ground points only for things standing on the ground (see Calibration).
-- Not yet run with the real dog in a real camera's view: the tag detection range outdoors, the real camera-to-hub
+- The robot is recognised by its tag inside a detection box (works before calibration) or, once calibrated, by its
+  pose; an untagged robot of another kind would raise events on itself.
+- Not yet run with the real dog walking through the camera's view (the dog was in view and its tag was read through
+  the window screen, but no calibration walk yet): the tag detection range outdoors, the real camera-to-hub
   delay, the pose noise of the Go2's odometry and the map transform are UNVERIFIED. Expect the real error to sit
   between the "3 cm" and "8 cm" rows above until measured.
 - Tag mount height on the dog (`tag.dz`, default 0.09 m above the hub's body pose) is UNVERIFIED: measure it.
