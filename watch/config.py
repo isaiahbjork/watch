@@ -12,7 +12,9 @@ DEFAULTS: dict = {
     "camera": {
         "name": "yard",
         "source": "avf:Razer Kiyo",
-        "fps": 4,  # pipeline rate; <= 5 keeps the CPU low
+        "fps": 8,  # frames read from the camera (= the live feed rate the hub/app see)
+        "detect_fps": 4,  # frames the detection pipeline looks at; <= 5 keeps the CPU low
+        "stream_width": 1280,  # width of the live feed (/video.mjpeg, /frame.jpg)
         "size": [1920, 1080],  # full-resolution frame size the pipeline works in (calibration pixels refer to it)
         "hfov_deg": None,  # if known, fixes the focal length in the tag solve (much more accurate, see README)
         "warmup_s": 2.0,  # frames ignored after start (auto exposure settling)

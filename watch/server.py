@@ -213,10 +213,11 @@ class App:
         src = str(self.cfg["camera"]["source"])
         srv = self.cfg["server"]
         base = f"http://127.0.0.1:{srv['port']}"
+        sw = min(int(self.cfg["camera"].get("stream_width") or 1280), self.pipe.size[0])
         return {"id": self.camera_id(), "name": self.cfg["camera"]["name"],
                 "kind": "usb" if src.startswith("avf:") else "rtsp" if src.startswith("rtsp") else "http"
                 if src.startswith("http") else "file",
-                "source_url": base + "/video.mjpeg", "w": 960, "h": int(960 * self.pipe.size[1] / self.pipe.size[0]),
+                "source_url": base + "/video.mjpeg", "w": sw, "h": int(round(sw * self.pipe.size[1] / self.pipe.size[0])),
                 "fps": self.cfg["camera"]["fps"], "calibrated": self.pipe.cal is not None,
                 "events_url": f"ws://127.0.0.1:{srv['port']}/hub/events"}
 

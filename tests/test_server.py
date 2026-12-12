@@ -104,7 +104,7 @@ def test_manual_and_auto_dispatch(tmp_path):
 
 def test_pipeline_runs_from_synth_source(tmp_path):
     async def go():
-        app, store = make(tmp_path, camera={"warmup_s": 0})
+        app, store = make(tmp_path, camera={"warmup_s": 0, "detect_fps": 20})
         async with TestClient(TestServer(app.make_app())) as cl:
             t0 = time.monotonic()
             while app.pipe.stats["frames"] < 20 and time.monotonic() - t0 < 10:

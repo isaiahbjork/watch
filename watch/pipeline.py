@@ -141,6 +141,7 @@ class Pipeline:
         self.preview_wanted = 0  # >0 while someone watches the live view (boxes)
         self.raw_wanted = 0  # >0 while someone pulls /video.mjpeg (no boxes)
         self._raw_t = 0.0
+        self.raw_size = None
         self._preview_cond = threading.Condition()
         self.stats = {"fps": 0.0, "frames": 0, "loop_ms": 0.0, "detector_ms": None, "detector_runs": 0,
                       "motion_frac": 0.0, "cpu_pct_watch": None, "cpu_pct_ffmpeg": None, "events": 0,
@@ -190,33 +191,66 @@ class Pipeline:
             self.thread.join(timeout=5)
 
     def _run(self):
-        try:
-            src = self.source_factory()
-        except Exception as e:
-            self.stats["error"] = f"source: {e}"
-            log.error("source failed: %s", e)
-            self.running = False
-            return
-        self.stats["source"] = src.name
+        """Open the source and loop; a missing/busy/dropped camera is retried with backoff (2 -> 30 s) for as
+        long as Watch runs. A finite source (file, folder, synthetic) ends the loop when it ends."""
+        backoff = 2.0
+        while self.running:
+            try:
+                src = self.source_factory()
+            except Exception as e:
+                self.stats["error"] = f"source: {e}"[:300]
+                self.stats["source_up"] = False
+                log.warning("source failed (retry in %.0f s): %s", backoff, e)
+                self._sleep(backoff)
+                backoff = min(backoff * 2, 30.0)
+                continue
+            self.stats["source"], self.stats["error"], self.stats["source_up"] = src.name, None, True
+            got = self._loop(src)
+            self.stats["source_up"] = False
+            finite = not hasattr(src, "proc")
+            if finite or not self.running:
+                break
+            backoff = 2.0 if got else min(backoff * 2, 30.0)
+            self.stats["error"] = self.stats.get("error") or "source ended"
+            log.warning("source ended (retry in %.0f s)", backoff)
+            self._sleep(backoff)
+        self.running = False
+
+    def _sleep(self, s):
+        end = time.monotonic() + s
+        while self.running and time.monotonic() < end:
+            time.sleep(0.2)
+
+    def _loop(self, src) -> int:
+        """Frames from one opened source. Every frame feeds the live stream; the detection pipeline runs at most
+        camera.detect_fps. Returns the number of frames read."""
         warm_until = time.monotonic() + float(self.cfg["camera"].get("warmup_s", 0) or 0)
-        n0, t0 = 0, time.monotonic()
+        n0, t0, got = 0, time.monotonic(), 0
         cpu0, ffcpu0 = time.process_time(), None
         ffpid = getattr(getattr(src, "proc", None), "pid", None)
+        last_proc = -1e9
         try:
             while self.running:
                 r = src.read()
                 if r is None:
                     break
+                got += 1
                 t, frame = r
                 if (frame.shape[1], frame.shape[0]) != self.size:
                     frame = cv2.resize(frame, self.size, interpolation=cv2.INTER_AREA)
                 if t < warm_until:
                     continue
-                tl = time.monotonic()
-                self.process(t, frame)
-                self.stats["loop_ms"] = round((time.monotonic() - tl) * 1e3, 1)
-                self.stats["frames"] += 1
-                n0 += 1
+                dfps = float(self.cfg["camera"].get("detect_fps") or self.cfg["camera"].get("fps", 4))
+                if t - last_proc >= 1.0 / max(dfps, 0.1) - 0.01:
+                    last_proc = t
+                    tl = time.monotonic()
+                    self.process(t, frame)
+                    self.stats["loop_ms"] = round((time.monotonic() - tl) * 1e3, 1)
+                    self.stats["frames"] += 1
+                    n0 += 1
+                else:
+                    self._render_raw(frame)
+                self.stats["stream_frames"] = self.stats.get("stream_frames", 0) + 1
                 dt = time.monotonic() - t0
                 if dt >= 5.0:
                     self.stats["fps"] = round(n0 / dt, 2)
@@ -233,7 +267,7 @@ class Pipeline:
             self.stats["error"] = f"pipeline: {type(e).__name__}: {e}"
         finally:
             src.close()
-            self.running = False
+        return got
 
     def process(self, t: float, frame: np.ndarray) -> list[dict]:
         """One frame. Returns the events raised (also handed to on_event)."""
@@ -342,22 +376,12 @@ class Pipeline:
 
     # preview ---------------------------------------------------------------------------------------------
     def _render(self, frame, regions, shown, tags):
-        # raw = redacted, no boxes (calibration clicks, the hub's camera feed); rendered at most 1/s when nobody streams
-        now = time.monotonic()
-        want_raw = self.raw_wanted > 0 or self.raw_jpeg is None or now - self._raw_t >= 1.0
-        if self.preview_wanted <= 0 and not want_raw:
+        self._render_raw(frame)
+        if self.preview_wanted <= 0:
             return
         W, H = self.size
         s = 960 / W
         img = cv2.resize(redact(frame, self.zones), (960, int(H * s)), interpolation=cv2.INTER_AREA)
-        if want_raw:
-            self._raw_t = now
-            raw = cv2.imencode(".jpg", img, [cv2.IMWRITE_JPEG_QUALITY, 80])[1].tobytes()
-            with self._preview_cond:
-                self.raw_jpeg = raw
-                self._preview_cond.notify_all()
-        if self.preview_wanted <= 0:
-            return
         for z in self.zones:
             pts = np.array([[p[0] * 960, p[1] * H * s] for p in z.get("points", [])], np.int32)
             if len(pts) >= 3:
@@ -384,6 +408,23 @@ class Pipeline:
         jpg = cv2.imencode(".jpg", img, [cv2.IMWRITE_JPEG_QUALITY, 75])[1].tobytes()
         with self._preview_cond:
             self.preview_jpeg = jpg
+            self._preview_cond.notify_all()
+
+    def _render_raw(self, frame):
+        """Redacted frame, no boxes, camera.stream_width wide (the hub feed, calibration clicks). Encoded on
+        every frame while someone pulls /video.mjpeg, else at most once a second."""
+        now = time.monotonic()
+        if not (self.raw_wanted > 0 or self.raw_jpeg is None or now - self._raw_t >= 1.0):
+            return
+        self._raw_t = now
+        W, H = self.size
+        sw = int(self.cfg["camera"].get("stream_width") or 1280)
+        img = redact(frame, self.zones)
+        if sw < W:
+            img = cv2.resize(img, (sw, int(round(H * sw / W))), interpolation=cv2.INTER_AREA)
+        raw = cv2.imencode(".jpg", img, [cv2.IMWRITE_JPEG_QUALITY, 80])[1].tobytes()
+        with self._preview_cond:
+            self.raw_jpeg, self.raw_size = raw, (img.shape[1], img.shape[0])
             self._preview_cond.notify_all()
 
     def wait_preview(self, timeout=2.0, raw=False) -> bytes | None:
