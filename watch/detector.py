@@ -1,7 +1,6 @@
 """Object detector: D-FINE-N (COCO, Apache-2.0) on onnxruntime (MIT), CPU, few threads.
 
-Adapted from Isaiah Bjorklund's `core/adapters_svc/detectors.py` (Sinew Motion robotics repo, same author), which
-verified the licence chain: weights onnx-community/dfine-nano-coco-ONNX, an ONNX export of
+Licence chain (verified by the author): weights onnx-community/dfine-nano-coco-ONNX, an ONNX export of
 ustc-community/dfine-nano-coco (HF conversion of the D-FINE authors' dfine_n_coco.pth, Apache-2.0).
 D-FINE: Peng et al. 2024, https://github.com/Peterande/D-FINE (Apache-2.0).
 Ultralytics / YOLO is deliberately NOT used (AGPL-3.0).
