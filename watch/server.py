@@ -21,6 +21,10 @@
     POST /api/ground               {u, v} -> ground point (full-res px)
     GET  /api/robot/map            the hub's map cloud thinned for a top-down click map (read-only proxy)
     WS   /ws                       {"t":"event"|"event_update"|"status", ...}
+
+Many cameras, one process: camera-specific routes take ?camera=<id> (hub id "watch-<key>" or the key), default the
+first camera. GET /cameras (list), POST /cameras/add {name, source} (runtime, persisted), DELETE /cameras/{id},
+GET /cameras/discover (AVFoundation devices, ONVIF WS-Discovery, mDNS RTSP services on the LAN).
 """
 from __future__ import annotations
 
@@ -39,27 +43,87 @@ log = logging.getLogger("watch.server")
 WEB = Path(__file__).with_name("web")
 
 
+class Cam:
+    """One camera: its config view, its pipeline, and per-camera UI state."""
+
+    def __init__(self, key: str, view, pipe):
+        self.key, self.view, self.pipe = key, view, pipe
+        self.id = "watch-" + key  # the hub's camera id
+        pipe.camera_id = self.id
+        self.pending_cal = None
+        self._meta_key = None
+        self._meta = None
+
+    @property
+    def name(self) -> str:
+        return self.view["camera"].get("name") or self.key
+
+
+def _mask_source(src: str) -> str:
+    """rtsp://user:pass@host/... -> rtsp://user:***@host/... (never show credentials)."""
+    import re
+    return re.sub(r"(//[^:/@]+):[^@/]+@", r"\1:***@", str(src))
+
+
 class App:
-    def __init__(self, cfg, pipeline, store, robot=None, judge: ClaudeJudge | None = None, rules=None):
-        self.cfg, self.pipe, self.store, self.robot = cfg, pipeline, store, robot
+    def __init__(self, cfg, pipeline=None, store=None, robot=None, judge: ClaudeJudge | None = None, rules=None,
+                 pipe_factory=None):
+        """pipeline: one ready Pipeline (single camera, tests). pipe_factory(view) -> Pipeline: one per camera in
+        cfg.cameras() and per camera added at runtime (the shared detector lives in the factory)."""
+        self.cfg, self.store, self.robot = cfg, store, robot
         self.judge = judge or ClaudeJudge(**cfg["vision"])
+        self.pipe_factory = pipe_factory
+        self.cams: dict[str, Cam] = {}
+        if pipeline is not None:
+            from .config import slug
+            key = slug(cfg["camera"].get("name") or "camera")
+            self.cams["watch-" + key] = Cam(key, cfg, pipeline)
+        else:
+            from .config import CameraView
+            for e in cfg.cameras():
+                self._add_cam(e["id"], CameraView(cfg, e["id"]))
         if rules is None:
             from .rules import Rules
             rules = Rules(Path(store.root).parent / "rules.json")
         self.rules = rules
         self.rules.on_change = self._rules_changed
-        self._rules_changed()
         self.ws: set[web.WebSocketResponse] = set()
         self.hub_ws: set[web.WebSocketResponse] = set()
+        self._hub_ws_cam: dict = {}  # hub events socket -> camera id it asked for (None = all)
         self.loop: asyncio.AbstractEventLoop | None = None
-        self.pending_cal = None
         self._last_auto: dict[str, float] = {}
         self._rule_try: dict[str, float] = {}
-        pipeline.on_event = self._on_event_thread
+        self._rules_changed()
+
+    def _add_cam(self, key, view) -> Cam:
+        cam = Cam(key, view, self.pipe_factory(view))
+        cam.pipe.on_event = self._on_event_thread
+        self.cams[cam.id] = cam
+        return cam
+
+    @property
+    def pipe(self):  # the first camera's pipeline (single-camera callers, tests)
+        return next(iter(self.cams.values())).pipe
+
+    def cam(self, req=None, cid: str | None = None) -> Cam:
+        cid = cid or (req.query.get("camera") if req is not None else None)
+        if not cid:
+            return next(iter(self.cams.values()))
+        c = self.cams.get(cid) or self.cams.get("watch-" + cid)
+        if c is None:
+            raise web.HTTPNotFound(text=f"no camera {cid}")
+        return c
+
+    def cam_of_event(self, d) -> Cam:
+        c = d.get("camera")
+        for cam in self.cams.values():
+            if c in (cam.id, cam.key, cam.name):
+                return cam
+        return next(iter(self.cams.values()))
 
     # events ----------------------------------------------------------------------------------------------
     def _on_event_thread(self, ev, snapshot):
-        """Called on the pipeline thread."""
+        """Called on a pipeline thread."""
         d = self.store.add(ev, snapshot)
         if self.loop:
             asyncio.run_coroutine_threadsafe(self._after_event(d, snapshot), self.loop)
@@ -78,21 +142,26 @@ class App:
 
     # rules (contract v1.1) ---------------------------------------------------------------------------------
     def _rules_changed(self):
-        """The detector also looks for every label an active rule needs."""
-        self.pipe.extra_labels = self.rules.labels()
+        """Every detector also looks for the labels an active rule needs."""
+        labels = self.rules.labels()
+        for cam in self.cams.values():
+            cam.pipe.extra_labels = labels
         if getattr(self, "loop", None):
             self.loop.call_soon_threadsafe(self.placement_changed)
 
-    def _rule_zone_check(self, zones, event) -> bool:
-        import cv2
-        import numpy as np
-        W, H = self.pipe.size
-        u, v = event["foot"][0] / W, event["foot"][1] / H
-        return any(cv2.pointPolygonTest(np.array(z.get("points", z) if isinstance(z, dict) else z, np.float32),
-                                        (float(u), float(v)), False) >= 0 for z in zones)
+    def _zone_checker(self, cam: Cam):
+        def check(zones, event) -> bool:
+            import cv2
+            import numpy as np
+            W, H = cam.pipe.size
+            u, v = event["foot"][0] / W, event["foot"][1] / H
+            return any(cv2.pointPolygonTest(np.array(z.get("points", z) if isinstance(z, dict) else z, np.float32),
+                                            (float(u), float(v)), False) >= 0 for z in zones)
+        return check
 
     async def _run_rules(self, d, snapshot):
-        cands = self.rules.candidates(d, self.camera_id(), self._rule_zone_check)
+        cam = self.cam_of_event(d)
+        cands = self.rules.candidates(d, cam.id, self._zone_checker(cam))
         if not cands:
             return
         loop = asyncio.get_running_loop()
@@ -152,15 +221,16 @@ class App:
             if nd and self.loop:
                 asyncio.run_coroutine_threadsafe(self._broadcast({"t": "event_update", "event": nd}), self.loop)
 
+        cam = self.cam_of_event(d)
         acc = None
-        cal = self.pipe.cal
+        cal = cam.pipe.cal
         if cal is not None and cal.residual_m is not None:
             acc = max(0.3, 3 * cal.residual_m)
         if rule:
-            res = await self.robot.dispatch(d, on_update, accuracy_m=acc, rule=rule,
-                                            snapshot_url=f"/cameras/{self.camera_id()}/events/{d['id']}.jpg")
+            res = await self.robot.dispatch({**d, "camera": cam.name}, on_update, accuracy_m=acc, rule=rule,
+                                            snapshot_url=f"/cameras/{cam.id}/events/{d['id']}.jpg")
         else:
-            res = await self.robot.dispatch(d, on_update, accuracy_m=acc)
+            res = await self.robot.dispatch({**d, "camera": cam.name}, on_update, accuracy_m=acc)
         res["auto"] = auto
         nd = self.store.update(ev_id, dispatch=res)
         await self._broadcast({"t": "event_update", "event": nd})
@@ -168,8 +238,11 @@ class App:
 
     async def _broadcast(self, m):
         if m.get("t") in ("event", "event_update") and self.hub_ws:
-            hs = json.dumps(self.hub_event(m["event"]))
+            he = self.hub_event(m["event"])
+            hs = json.dumps(he)
             for ws in list(self.hub_ws):
+                if self._hub_ws_cam.get(ws) and self._hub_ws_cam[ws] != he["camera"]:
+                    continue  # the hub reads one events socket per camera
                 try:
                     await ws.send_str(hs)
                 except Exception:
@@ -182,24 +255,34 @@ class App:
                 self.ws.discard(ws)
 
     # status ----------------------------------------------------------------------------------------------
-    def status(self) -> dict:
-        cal = self.pipe.cal
-        tc = self.pipe.tags
+    def cam_status(self, cam: Cam) -> dict:
+        cal, tc = cam.pipe.cal, cam.pipe.tags
+        det = cam.pipe._detector
+        det = det.loaded if hasattr(det, "loaded") else det
         return {
-            "camera": {"name": self.cfg["camera"]["name"], "source": self.pipe.stats.get("source"),
-                       "size": list(self.pipe.size), "running": self.pipe.running},
-            "pipeline": self.pipe.stats,
-            "detector": getattr(self.pipe._detector, "name", None),
+            "camera": {"id": cam.id, "key": cam.key, "name": cam.name, "source": cam.pipe.stats.get("source"),
+                       "size": list(cam.pipe.size), "running": cam.pipe.running},
+            "pipeline": cam.pipe.stats,
+            "detector": getattr(det, "name", None),
             "calibration": None if cal is None else {
                 "kind": cal.kind, "method": cal.method, "frame": cal.frame, "map": cal.map_name, "n": cal.n,
                 "residual_m": cal.residual_m, "residual_px": getattr(cal, "residual_px", None)},
             "tag_collect": {"active": tc.active, "sightings": len(tc.raw), "seen_total": tc.seen,
-                            "pending": None if self.pending_cal is None else self.pending_cal.to_dict()},
+                            "pending": None if cam.pending_cal is None else cam.pending_cal.to_dict()},
+            "zones": len(cam.view.get("zones") or []),
+        }
+
+    def status(self, cam: Cam | None = None) -> dict:
+        cam = cam or self.cam()
+        return {
+            **self.cam_status(cam),
+            "cameras": [{"id": c.id, "key": c.key, "name": c.name, "running": c.pipe.running,
+                         "calibrated": c.pipe.cal is not None, "fps": c.pipe.stats.get("fps")}
+                        for c in self.cams.values()],
             "robot": None if self.robot is None else self.robot.status(),
             "vision": self.judge.status(),
             "rules": self.rules.status(),
             "dispatch": self.cfg["dispatch"],
-            "zones": len(self.cfg.get("zones") or []),
             "privacy": {"recording": False, "retention_days": self.cfg["events"]["retention_days"]},
         }
 
@@ -218,15 +301,17 @@ class App:
     async def index(self, req):
         return web.FileResponse(WEB / "index.html", headers={"Cache-Control": "no-cache"})
 
-    async def stream(self, req):
+    async def _mjpeg(self, req, raw: bool):
+        cam = self.cam(req)
         resp = web.StreamResponse(headers={"Content-Type": "multipart/x-mixed-replace; boundary=frame",
                                            "Cache-Control": "no-cache"})
         await resp.prepare(req)
-        self.pipe.preview_wanted += 1
+        attr = "raw_wanted" if raw else "preview_wanted"
+        setattr(cam.pipe, attr, getattr(cam.pipe, attr) + 1)
         loop = asyncio.get_running_loop()
         try:
             while True:
-                jpg = await loop.run_in_executor(None, self.pipe.wait_preview, 2.0)
+                jpg = await loop.run_in_executor(None, cam.pipe.wait_preview, 2.0, raw)
                 if jpg is None:
                     await asyncio.sleep(0.2)
                     continue
@@ -235,99 +320,99 @@ class App:
         except (ConnectionResetError, asyncio.CancelledError):
             pass
         finally:
-            self.pipe.preview_wanted -= 1
+            setattr(cam.pipe, attr, getattr(cam.pipe, attr) - 1)
         return resp
+
+    async def stream(self, req):
+        return await self._mjpeg(req, False)
 
     async def video(self, req):
         """Redacted frames without boxes, multipart JPEG (the hub's /cameras/{id}/video.mjpeg pulls this)."""
-        resp = web.StreamResponse(headers={"Content-Type": "multipart/x-mixed-replace; boundary=frame",
-                                           "Cache-Control": "no-cache"})
-        await resp.prepare(req)
-        self.pipe.raw_wanted += 1
-        loop = asyncio.get_running_loop()
-        try:
-            while True:
-                jpg = await loop.run_in_executor(None, self.pipe.wait_preview, 2.0, True)
-                if jpg is None:
-                    await asyncio.sleep(0.2)
-                    continue
-                await resp.write(b"--frame\r\nContent-Type: image/jpeg\r\nContent-Length: " +
-                                 str(len(jpg)).encode() + b"\r\n\r\n" + jpg + b"\r\n")
-        except (ConnectionResetError, asyncio.CancelledError):
-            pass
-        finally:
-            self.pipe.raw_wanted -= 1
-        return resp
+        return await self._mjpeg(req, True)
 
-    # hub camera contract (brief "External cameras" v1) --------------------------------------------------
-    def camera_id(self) -> str:
-        return "watch-" + "".join(ch if ch.isalnum() else "-" for ch in self.cfg["camera"]["name"].lower())
+    # hub camera contract (brief "External cameras" v1, v1.1, v1.2) ----------------------------------------
+    def camera_id(self, cam: Cam | None = None) -> str:
+        return (cam or self.cam()).id
 
-    def camera_info(self) -> dict:
-        src = str(self.cfg["camera"]["source"])
+    def camera_info(self, cam: Cam | None = None) -> dict:
+        cam = cam or self.cam()
+        c = cam.view["camera"]
+        src = str(c.get("source"))
         srv = self.cfg["server"]
         base = f"http://127.0.0.1:{srv['port']}"
-        sw = min(int(self.cfg["camera"].get("stream_width") or 1280), self.pipe.size[0])
-        return {"id": self.camera_id(), "name": self.cfg["camera"]["name"],
+        size = cam.pipe.size
+        sw = min(int(c.get("stream_width") or 1280), size[0])
+        return {"id": cam.id, "name": cam.name,
                 "kind": "usb" if src.startswith("avf:") else "rtsp" if src.startswith("rtsp") else "http"
                 if src.startswith("http") else "file",
-                "source_url": base + "/video.mjpeg", "w": sw, "h": int(round(sw * self.pipe.size[1] / self.pipe.size[0])),
-                "fps": self.cfg["camera"]["fps"], "calibrated": self.pipe.cal is not None,
-                "events_url": f"ws://127.0.0.1:{srv['port']}/hub/events", "watch_url": base,
-                "rules_active": self.rules_active(), "meta": self.camera_meta()}
+                "source_url": f"{base}/video.mjpeg?camera={cam.id}", "w": sw, "h": int(round(sw * size[1] / size[0])),
+                "fps": c.get("fps"), "calibrated": cam.pipe.cal is not None,
+                "events_url": f"ws://127.0.0.1:{srv['port']}/hub/events?camera={cam.id}", "watch_url": base,
+                "rules_active": self.rules_active(cam), "meta": self.camera_meta(cam)}
 
-    def rules_active(self) -> int:
-        return len([r for r in self.rules.active()
-                    if r.get("cameras") == "all" or self.camera_id() in (r.get("cameras") or [])])
+    def camera_infos(self) -> list[dict]:
+        return [self.camera_info(c) for c in self.cams.values()]
 
-    def camera_meta(self) -> dict:
+    def rules_active(self, cam: Cam | None = None) -> int:
+        cid = self.camera_id(cam)
+        return len([r for r in self.rules.active() if r.get("cameras") == "all" or cid in (r.get("cameras") or [])])
+
+    def camera_meta(self, cam: Cam | None = None) -> dict:
         """External cameras v1.2 meta (watch/meta.py); cached until calibration / zones / rules change."""
-        key = (id(self.pipe.cal), json.dumps(self.cfg.get("zones") or []), self.rules_active(),
-               self.cfg["camera"].get("hfov_deg"))
-        if getattr(self, "_meta_key", None) != key:
+        cam = cam or self.cam()
+        zones = cam.view.get("zones") or []
+        hf = cam.view["camera"].get("hfov_deg")
+        key = (id(cam.pipe.cal), json.dumps(zones), self.rules_active(cam), hf)
+        if cam._meta_key != key:
             from .meta import camera_meta
-            self._meta = camera_meta(self.pipe.cal, self.cfg.get("zones") or [], self.pipe.size,
-                                     self.cfg["camera"].get("hfov_deg"), key[2])
-            self._meta_key = key
-        return self._meta
+            cam._meta = camera_meta(cam.pipe.cal, zones, cam.pipe.size, hf, key[2])
+            cam._meta_key = key
+        return cam._meta
 
     def placement_changed(self):
-        """Calibration / zones / rules changed: re-register now (not in up to 10 s)."""
+        """Calibration / zones / rules / cameras changed: re-register now (not in up to 10 s)."""
         if self.robot is not None and hasattr(self.robot, "register_now"):
             self.robot.register_now()
 
     def hub_event(self, d) -> dict:
         """An event in the hub's camera_event shape: box [x, y, w, h] as 0..1 of the frame."""
-        W, H = self.pipe.size
+        cam = self.cam_of_event(d)
+        W, H = cam.pipe.size
         x0, y0, x1, y1 = d["box"]
         g = d.get("ground")
-        return {"t": "camera_event", "camera": self.camera_id(), "id": d["id"], "ts": d["ts"], "label": d["label"],
+        return {"t": "camera_event", "camera": cam.id, "id": d["id"], "ts": d["ts"], "label": d["label"],
                 "description": d.get("description"),
                 "box": [round(x0 / W, 4), round(y0 / H, 4), round((x1 - x0) / W, 4), round((y1 - y0) / H, 4)],
                 "ground": None if not g else {"x": g["x"], "y": g["y"], "frame": g.get("frame", "M")},
-                "snapshot": f"/cameras/{self.camera_id()}/events/{d['id']}.jpg",
+                "snapshot": f"/cameras/{cam.id}/events/{d['id']}.jpg",
                 "source_snapshot": d["snapshot"], "vision": d.get("vision"), "dispatch": d.get("dispatch"),
                 **({"rule": d["rule"]} if d.get("rule") else {})}
 
     async def hub_events_ws(self, req):
-        """Events for the hub (contract camera_event), newest state of each event on every change."""
+        """Events for the hub (contract camera_event). ?camera=<id>: only that camera's events (the hub opens one
+        socket per registered camera and files what arrives under that camera); without it, every camera's."""
         ws = web.WebSocketResponse(heartbeat=20)
         await ws.prepare(req)
+        want = req.query.get("camera")
+        self._hub_ws_cam[ws] = self.cam(cid=want).id if want and (want in self.cams or "watch-" + want in self.cams) \
+            else None
         self.hub_ws.add(ws)
         try:
             async for _ in ws:
                 pass
         finally:
             self.hub_ws.discard(ws)
+            self._hub_ws_cam.pop(ws, None)
         return ws
 
     async def frame(self, req):
-        if self.pipe.raw_jpeg is None:
+        cam = self.cam(req)
+        if cam.pipe.raw_jpeg is None:
             raise web.HTTPServiceUnavailable(text="no frame yet")
-        return web.Response(body=self.pipe.raw_jpeg, content_type="image/jpeg", headers={"Cache-Control": "no-cache"})
+        return web.Response(body=cam.pipe.raw_jpeg, content_type="image/jpeg", headers={"Cache-Control": "no-cache"})
 
     async def api_status(self, req):
-        return web.json_response(self.status())
+        return web.json_response(self.status(self.cam(req)))
 
     async def api_events(self, req):
         return web.json_response(self.store.list(int(req.query.get("limit", 100))))
@@ -359,79 +444,88 @@ class App:
     EDITABLE = ("zones", "dispatch", "vision", "detector", "tag", "events")  # never robot URLs or the camera source over HTTP
 
     async def api_config(self, req):
+        cam = self.cam(req)
         if req.method == "POST":
             patch = await req.json()
             patch = {k: v for k, v in patch.items() if k in self.EDITABLE}
-            self.cfg.update(patch)
+            cam.view.update(patch)  # zones go to this camera, the rest is global
             if "zones" in patch:
-                self.pipe.set_zones(self.cfg["zones"])
+                cam.pipe.set_zones(cam.view.get("zones") or [])
                 self.placement_changed()
             if "vision" in patch:
                 v = self.cfg["vision"]
                 self.judge.enabled = bool(v.get("enabled"))
                 self.judge.min_interval_s, self.judge.max_per_hour = v["min_interval_s"], v["max_per_hour"]
-            if "detector" in patch and self.pipe._detector is not None and hasattr(self.pipe._detector, "min_confidence"):
-                self.pipe._detector.min_confidence = self.cfg["detector"]["min_confidence"]
-                pass  # labels are filtered per frame from the config (+ active rule labels)
+            if "detector" in patch:
+                for c in self.cams.values():
+                    det = c.pipe._detector
+                    det = det.loaded if hasattr(det, "loaded") else det
+                    if det is not None and hasattr(det, "min_confidence"):
+                        det.min_confidence = self.cfg["detector"]["min_confidence"]
             if "tag" in patch:
-                self.pipe.tags.cfg = self.cfg["tag"]
+                for c in self.cams.values():
+                    c.pipe.tags.cfg = self.cfg["tag"]
             if "events" in patch:
                 self.store.retention_days = float(self.cfg["events"]["retention_days"])
-        return web.json_response({k: self.cfg.get(k) for k in self.EDITABLE + ("robot", "calibration")})
+        out = {k: self.cfg.get(k) for k in self.EDITABLE + ("robot",)}
+        out["zones"], out["calibration"] = cam.view.get("zones") or [], cam.view.get("calibration")
+        return web.json_response(out)
+
+    def _set_cal(self, cam: Cam, cal):
+        cam.view.update({"calibration": None if cal is None else cal.to_dict()})
+        cam.pipe.set_calibration(cal)
+        self.placement_changed()
 
     async def api_calibration(self, req):
+        cam = self.cam(req)
         if req.method == "DELETE":
-            self.cfg.update({"calibration": None})
-            self.pipe.set_calibration(None)
-            self.placement_changed()
-        cal = self.pipe.cal
+            self._set_cal(cam, None)
+        cal = cam.pipe.cal
         return web.json_response(None if cal is None else cal.to_dict())
 
     async def api_cal_manual(self, req):
+        cam = self.cam(req)
         body = await req.json()
         try:
-            cal = solve_homography(body["points"], self.pipe.size, frame=body.get("frame", "M"), map_name=body.get("map"))
+            cal = solve_homography(body["points"], cam.pipe.size, frame=body.get("frame", "M"), map_name=body.get("map"))
         except (KeyError, ValueError) as e:
             return web.json_response({"ok": False, "reason": str(e)}, status=400)
-        self.cfg.update({"calibration": cal.to_dict()})
-        self.pipe.set_calibration(cal)
-        self.placement_changed()
+        self._set_cal(cam, cal)
         return web.json_response({"ok": True, "calibration": cal.to_dict()})
 
     async def api_cal_tag(self, req):
+        cam = self.cam(req)
         body = await req.json()
-        a, tc = body.get("action"), self.pipe.tags
+        a, tc = body.get("action"), cam.pipe.tags
         if a == "start":
             if self.robot is None:
                 return web.json_response({"ok": False, "reason": "no robot pose feed (robot.state_url)"}, status=400)
             tc.start()
-            self.pending_cal = None
+            cam.pending_cal = None
         elif a == "stop":
             tc.stop()
         elif a == "solve":
-            hf = self.cfg["camera"].get("hfov_deg")
+            hf = cam.view["camera"].get("hfov_deg")
             import math
-            f_known = self.pipe.size[0] / 2 / math.tan(math.radians(hf) / 2) if hf else None
+            f_known = cam.pipe.size[0] / 2 / math.tan(math.radians(hf) / 2) if hf else None
             try:
-                self.pending_cal = await asyncio.get_running_loop().run_in_executor(
-                    None, tc.solve, self.robot.poses, self.pipe.size, f_known)
+                cam.pending_cal = await asyncio.get_running_loop().run_in_executor(
+                    None, tc.solve, self.robot.poses, cam.pipe.size, f_known)
             except ValueError as e:
                 return web.json_response({"ok": False, "reason": str(e)}, status=400)
-            return web.json_response({"ok": True, "calibration": self.pending_cal.to_dict()})
+            return web.json_response({"ok": True, "calibration": cam.pending_cal.to_dict()})
         elif a == "apply":
-            if self.pending_cal is None:
+            if cam.pending_cal is None:
                 return web.json_response({"ok": False, "reason": "solve first"}, status=400)
-            self.cfg.update({"calibration": self.pending_cal.to_dict()})
-            self.pipe.set_calibration(self.pending_cal)
-            self.pending_cal = None
-            self.placement_changed()
+            self._set_cal(cam, cam.pending_cal)
+            cam.pending_cal = None
         else:
             return web.json_response({"ok": False, "reason": "action: start|stop|solve|apply"}, status=400)
-        return web.json_response({"ok": True, "status": self.status()["tag_collect"]})
+        return web.json_response({"ok": True, "status": self.cam_status(cam)["tag_collect"]})
 
     async def api_ground(self, req):
         b = await req.json()
-        return web.json_response(self.pipe.ground_of(float(b["u"]), float(b["v"])))
+        return web.json_response(self.cam(req).pipe.ground_of(float(b["u"]), float(b["v"])))
 
     async def api_robot_map(self, req):
         """Read-only GET of the hub's /map/cloud (via the state URL's host), decoded and flattened to xy."""
@@ -457,6 +551,60 @@ class App:
         return web.json_response({"ok": True, "name": m.get("name"), "frame": "M", "xy": xy.tolist()[:20000],
                                   "robot": None if p is None else [p.x, p.y, p.yaw]})
 
+    # cameras ----------------------------------------------------------------------------------------------
+    def camera_listing(self) -> list[dict]:
+        return [{"id": c.id, "key": c.key, "name": c.name, "source": _mask_source(c.view["camera"].get("source")),
+                 "running": c.pipe.running, "live": bool(c.pipe.stats.get("source_up")),
+                 "calibrated": c.pipe.cal is not None, "fps": c.pipe.stats.get("fps"),
+                 "error": c.pipe.stats.get("error")} for c in self.cams.values()]
+
+    async def api_cameras(self, req):
+        return web.json_response({"cameras": self.camera_listing()})
+
+    async def api_camera_add(self, req):
+        if self.pipe_factory is None:
+            return web.json_response({"error": "this Watch runs a fixed camera"}, status=400)
+        try:
+            body = await req.json()
+        except ValueError:
+            return web.json_response({"error": "json body"}, status=400)
+        src = str((body or {}).get("source") or "").strip()
+        import re
+        if not (src.startswith(("avf:", "synth:")) or re.match(r"^(rtsps?|https?)://", src)):
+            return web.json_response({"error": "source: avf:<device name>, rtsp://..., http(s)://... MJPEG"},
+                                     status=400)
+        if not src.startswith("synth:") and any(c.view["camera"].get("source") == src for c in self.cams.values()):
+            return web.json_response({"error": "that source is already a camera"}, status=409)
+        from .config import CameraView
+        e = self.cfg.add_camera({"name": body.get("name") or src.split("/")[-1][:32], "source": src,
+                                 **{k: body[k] for k in ("fps", "hfov_deg") if k in body}})
+        cam = self._add_cam(e["id"], CameraView(self.cfg, e["id"]))
+        cam.pipe.extra_labels = self.rules.labels()
+        cam.pipe.start()
+        self.placement_changed()
+        log.info("camera %s added: %s", cam.id, _mask_source(src))
+        return web.json_response({"camera": next(x for x in self.camera_listing() if x["id"] == cam.id)})
+
+    async def api_camera_delete(self, req):
+        cid = req.match_info["id"]
+        cam = self.cams.get(cid) or self.cams.get("watch-" + cid)
+        if cam is None:
+            return web.json_response({"ok": False}, status=404)
+        if len(self.cams) == 1:
+            return web.json_response({"error": "the last camera stays (Watch needs one)"}, status=400)
+        cam.pipe.stop()
+        del self.cams[cam.id]
+        self.cfg.remove_camera(cam.key)
+        if self.robot is not None and hasattr(self.robot, "unregister"):
+            await self.robot.unregister(cam.id)
+        return web.json_response({"ok": True})
+
+    async def api_discover(self, req):
+        from .discover import discover
+        used = {str(c.view["camera"].get("source")) for c in self.cams.values()}
+        return web.json_response(await discover(used, timeout=float(req.query.get("timeout", 2.5))))
+
+    # rules -------------------------------------------------------------------------------------------------
     async def api_rules(self, req):
         if req.method == "POST":
             try:
@@ -468,7 +616,7 @@ class App:
                 return web.json_response({"rule": r} if r else {"error": "no rule"}, status=200 if r else 404)
             try:
                 r = await asyncio.get_running_loop().run_in_executor(None, self.rules.add, body or {},
-                                                                     [self.camera_id()])
+                                                                     [c.id for c in self.cams.values()])
             except ValueError as e:
                 return web.json_response({"error": str(e)}, status=400)
             return web.json_response({"rule": r})
@@ -493,8 +641,9 @@ class App:
                     return web.json_response({"error": "since: unix seconds or ISO"}, status=400)
         cam = q.get("camera")
         limit = max(1, min(int(q.get("limit", 50)), 500))
-        out = [self.hub_event(d) for d in self.store.list(500)
-               if d.get("ts", 0) > since and (not cam or cam == self.camera_id())]
+        out = [self.hub_event(d) for d in self.store.list(500) if d.get("ts", 0) > since]
+        if cam:
+            out = [e for e in out if e["camera"] in (cam, "watch-" + cam)]
         for e in out:
             e.pop("t", None)
         return web.json_response({"events": out[:limit]})
@@ -538,6 +687,10 @@ class App:
         r.add_route("POST", "/rules", self.api_rules)
         r.add_delete("/rules/{id}", self.api_rule_delete)
         r.add_get("/events", self.api_hub_events)
+        r.add_get("/cameras", self.api_cameras)
+        r.add_post("/cameras/add", self.api_camera_add)
+        r.add_get("/cameras/discover", self.api_discover)
+        r.add_delete("/cameras/{id}", self.api_camera_delete)
         r.add_static("/static/", WEB)
 
         async def on_startup(app):
@@ -546,15 +699,20 @@ class App:
                 await self.robot.start()
             self._bg = [asyncio.create_task(self._status_loop()), asyncio.create_task(self._prune_loop())]
             if self.robot and hasattr(self.robot, "register_loop") and self.cfg["robot"].get("register_camera"):
-                self._bg.append(asyncio.create_task(self.robot.register_loop(self.camera_info)))
-            self.pipe.start()
+                self._bg.append(asyncio.create_task(self.robot.register_loop(self.camera_infos)))
+            for c in self.cams.values():
+                c.pipe.start()
 
         async def on_cleanup(app):
-            self.pipe.stop()
+            for c in self.cams.values():
+                c.pipe.running = False
+            for c in self.cams.values():
+                c.pipe.stop()
             for t in getattr(self, "_bg", []):
                 t.cancel()
             if self.robot and hasattr(self.robot, "unregister") and self.cfg["robot"].get("register_camera"):
-                await self.robot.unregister(self.camera_id())
+                for c in self.cams.values():
+                    await self.robot.unregister(c.id)
             if self.robot:
                 await self.robot.stop()
 

@@ -119,6 +119,34 @@ class TagCollector:
         return best
 
 
+def make_detector(cfg):
+    d = cfg["detector"]
+    if d.get("kind") == "motion":
+        return MotionOnlyDetector()
+    # labels filtered per frame (config labels + the labels active rules need)
+    return DFineDetector(min_confidence=d.get("min_confidence", 0.45), threads=d.get("threads", 2), labels=None)
+
+
+class SharedDetector:
+    """One model for every camera's pipeline: loaded on first use (by whichever camera moves first, in its own
+    thread; startup never waits), then shared. DFineDetector serialises inference with its own lock."""
+
+    def __init__(self):
+        self._det = None
+        self._lock = threading.Lock()
+
+    def get(self, cfg):
+        if self._det is None:
+            with self._lock:
+                if self._det is None:
+                    self._det = make_detector(cfg)
+        return self._det
+
+    @property
+    def loaded(self):
+        return self._det
+
+
 class Pipeline:
     def __init__(self, cfg, source_factory, robot=None, on_event=None, detector=None):
         self.cfg = cfg
@@ -155,14 +183,10 @@ class Pipeline:
     # config ----------------------------------------------------------------------------------------------
     @property
     def detector(self):
+        if isinstance(self._detector, SharedDetector):
+            return self._detector.get(self.cfg)
         if self._detector is None:
-            d = self.cfg["detector"]
-            if d.get("kind") == "motion":
-                self._detector = MotionOnlyDetector()
-            else:
-                self._detector = DFineDetector(min_confidence=d.get("min_confidence", 0.45),
-                                               threads=d.get("threads", 2), labels=None)  # filtered per frame
-                # (config labels + labels active rules need)
+            self._detector = make_detector(self.cfg)
         return self._detector
 
     def set_zones(self, zones):
@@ -354,7 +378,7 @@ class Pipeline:
             tr.evented = True
             if self._cooldown(tr.label, g, t):
                 continue
-            ev = Event(camera=self.cfg["camera"]["name"], label=tr.label, confidence=round(tr.best_conf, 3),
+            ev = Event(camera=getattr(self, "camera_id", None) or self.cfg["camera"]["name"], label=tr.label, confidence=round(tr.best_conf, 3),
                        box=b.as_list(), foot=[round(b.foot[0], 1), round(b.foot[1], 1)], ground=g, track=tr.id,
                        description=f"{tr.label} (detector)")
             snap = redact(frame, self.zones)

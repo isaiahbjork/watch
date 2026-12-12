@@ -297,19 +297,23 @@ class HeelAdapter(RobotAdapter):
         return url.replace("ws://", "http://").replace("wss://", "https://").rsplit("/ws", 1)[0]
 
     async def register_loop(self, info_fn, every_s: float = 10.0):
-        """POST /cameras/register every `every_s` (the hub forgets cameras on restart; cheap: the hub keeps its puller). A hub without the endpoint
-        (404/405) is noted once in status and retried at the same slow rate."""
+        """POST /cameras/register for each camera every `every_s` (the hub forgets cameras on restart; cheap: the
+        hub keeps its puller), and at once after register_now(). info_fn() -> one info dict or a list of them."""
         base = self._http_base()
         while base:
-            try:
-                async with self._session.post(base + "/cameras/register", json=info_fn(),
-                                              timeout=aiohttp.ClientTimeout(total=5)) as r:
-                    self.registered = r.status < 300
-                    self.register_status = r.status
-            except asyncio.CancelledError:
-                raise
-            except Exception as e:
-                self.registered, self.register_status = False, type(e).__name__
+            infos = info_fn()
+            infos = infos if isinstance(infos, list) else [infos]
+            ok, st = True, None
+            for info in infos:
+                try:
+                    async with self._session.post(base + "/cameras/register", json=info,
+                                                  timeout=aiohttp.ClientTimeout(total=5)) as r:
+                        ok, st = ok and r.status < 300, r.status
+                except asyncio.CancelledError:
+                    raise
+                except Exception as e:
+                    ok, st = False, type(e).__name__
+            self.registered, self.register_status = ok, st
             self._reg_wake.clear()
             try:
                 await asyncio.wait_for(self._reg_wake.wait(), every_s)
@@ -322,7 +326,7 @@ class HeelAdapter(RobotAdapter):
 
     async def unregister(self, cam_id: str):
         base = self._http_base()
-        if not base or not getattr(self, "registered", False) or self._session is None or self._session.closed:
+        if not base or self._session is None or self._session.closed:
             return
         try:
             async with self._session.delete(f"{base}/cameras/{cam_id}", timeout=aiohttp.ClientTimeout(total=3)):

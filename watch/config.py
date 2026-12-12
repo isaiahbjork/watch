@@ -95,3 +95,98 @@ class Config:
         tmp = self.path.with_suffix(".tmp")
         tmp.write_text(json.dumps(self.data, indent=2))
         tmp.replace(self.path)
+
+    # cameras (one Watch, many cameras) -------------------------------------------------------------------
+    # data["cameras"] = [{id, name, source, zones, calibration, ...camera-section overrides (fps, size, hfov_deg)}].
+    # A config without it (v0.1: one `camera` section + top-level zones/calibration) is read as one camera.
+    def cameras(self) -> list[dict]:
+        with self._lock:
+            cams = self.data.get("cameras")
+            if not cams:
+                c = self.data["camera"]
+                cams = [{"id": slug(c.get("name") or "camera"), "name": c.get("name") or "Camera",
+                         "source": c.get("source"), "zones": self.data.get("zones") or [],
+                         "calibration": self.data.get("calibration")}]
+                self.data["cameras"] = cams
+            return cams
+
+    def camera_entry(self, key: str) -> dict | None:
+        return next((c for c in self.cameras() if c["id"] == key), None)
+
+    def add_camera(self, entry: dict) -> dict:
+        self.cameras()
+        with self._lock:
+            ids = {c["id"] for c in self.data["cameras"]}
+            base = slug(entry.get("id") or entry.get("name") or "camera")
+            key, n = base, 2
+            while key in ids:
+                key, n = f"{base}-{n}", n + 1
+            e = {"id": key, "name": str(entry.get("name") or key)[:64], "source": entry["source"], "zones": [],
+                 "calibration": None}
+            for k in ("fps", "size", "hfov_deg", "detect_fps", "stream_width"):
+                if k in entry:
+                    e[k] = entry[k]
+            self.data["cameras"].append(e)
+            self.save()
+            return e
+
+    def remove_camera(self, key: str) -> bool:
+        self.cameras()
+        with self._lock:
+            n = len(self.data["cameras"])
+            self.data["cameras"] = [c for c in self.data["cameras"] if c["id"] != key]
+            ok = len(self.data["cameras"]) != n
+            if ok:
+                self.save()
+            return ok
+
+    def update_camera(self, key: str, patch: dict) -> None:
+        with self._lock:
+            for c in self.data.get("cameras") or []:
+                if c["id"] == key:
+                    for k, v in patch.items():
+                        c[k] = copy.deepcopy(v)
+            self.save()
+
+
+def slug(s: str) -> str:
+    import re
+    return re.sub(r"[^a-z0-9]+", "-", str(s).lower()).strip("-") or "camera"
+
+
+class CameraView:
+    """What one camera's pipeline sees: the global config, with `camera` = global camera section + this camera's
+    overrides, and `zones` / `calibration` = this camera's own. Writes to zones / calibration go to the camera."""
+
+    PER_CAMERA = ("zones", "calibration")
+
+    def __init__(self, cfg: Config, key: str):
+        self.cfg, self.key = cfg, key
+
+    @property
+    def entry(self) -> dict:
+        return self.cfg.camera_entry(self.key) or {}
+
+    def __getitem__(self, k):
+        if k == "camera":
+            e = self.entry
+            return {**self.cfg["camera"], **{kk: v for kk, v in e.items() if kk not in self.PER_CAMERA + ("id",)}}
+        if k in self.PER_CAMERA:
+            return self.entry.get(k)
+        return self.cfg[k]
+
+    def get(self, k, default=None):
+        try:
+            v = self[k]
+        except KeyError:
+            return default
+        return default if v is None else v
+
+    def update(self, patch: dict, save: bool = True):
+        mine = {k: v for k, v in patch.items() if k in self.PER_CAMERA}
+        if mine:
+            self.cfg.update_camera(self.key, mine)
+        rest = {k: v for k, v in patch.items() if k not in self.PER_CAMERA}
+        if rest:
+            self.cfg.update(rest, save)
+        return self.cfg.data

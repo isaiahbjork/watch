@@ -59,6 +59,7 @@ h2 { font-size: 15px; margin: 0 0 8px; } h3 { font-size: 13px; margin: 12px 0 6p
     <button data-t="live" class="on">Live</button><button data-t="events">Events</button>
     <button data-t="calib">Calibrate</button><button data-t="zones">Zones</button><button data-t="settings">Settings</button>
   </nav>
+  <select id="camSel" aria-label="Camera"></select>
   <div id="stat">connecting...</div>
 </header>
 <main>
@@ -147,28 +148,39 @@ h2 { font-size: 15px; margin: 0 0 8px; } h3 { font-size: 13px; margin: 12px 0 6p
       <label>Labels <input id="sLabels" size="40"></label><label>Snapshot retention days <input type="number" id="sRet"></label></div>
     <p class="muted">No recording: live frames are never written. Only event snapshots are kept, for the retention period.</p>
   </div>
+  <div class="card">
+    <h2>Cameras</h2>
+    <div id="camList" class="mono"></div>
+    <div class="row" style="margin-top:8px"><input id="ncName" placeholder="Name (e.g. Front door)" size="18">
+      <input id="ncSrc" placeholder="avf:Device name, rtsp://user:pass@host/stream, http://.../mjpg" size="44">
+      <button class="b" id="ncAdd">Add camera</button><button class="b" id="ncFind">Find cameras</button></div>
+    <div id="ncFound" class="mono muted" style="margin-top:6px"></div>
+  </div>
   <button class="b primary" id="sSave">Save settings</button> <span id="sMsg" class="muted"></span>
 </section>
 </main>
 <script>
 const $ = s => document.querySelector(s);
+// many cameras: every camera-specific call carries ?camera=<id> (empty = the first camera)
+let CAM = ''; try { CAM = localStorage.getItem('watch.cam') || ''; } catch (e) {}
+const cq = p => CAM ? p + (p.includes('?') ? '&' : '?') + 'camera=' + encodeURIComponent(CAM) : p;
 const api = (p, o={}) => fetch(p, {headers: {'Content-Type': 'application/json'}, ...o}).then(r => r.json());
 const post = (p, b) => api(p, {method: 'POST', body: JSON.stringify(b)});
 let ST = null, CFG = null, SIZE = [1920, 1080];
-const esc = s => String(s ?? '').replace(/[&<>"]/g, c => ({'&':'&amp;','<':'&lt;','>':'&gt;','"':'&quot;'}[c]));
+const esc = s => String(s ?? '').replace(/[&<>"']/g, c => ({'&':'&amp;','<':'&lt;','>':'&gt;','"':'&quot;',"'":'&#39;'}[c]));
 
 // tabs
 document.querySelectorAll('#tabs button').forEach(b => b.onclick = () => {
   document.querySelectorAll('#tabs button').forEach(x => x.classList.toggle('on', x === b));
   document.querySelectorAll('section').forEach(s => s.classList.toggle('on', s.id === b.dataset.t));
   const live = b.dataset.t === 'live';
-  $('#stream').src = live ? '/stream.mjpg?' + Date.now() : '';
+  $('#stream').src = live ? cq('/stream.mjpg?t=' + Date.now()) : '';
   if (b.dataset.t === 'calib') { refreshFrame('#cframe'); renderCal(); }
   if (b.dataset.t === 'zones') { refreshFrame('#zframe'); }
   if (b.dataset.t === 'events') loadEvents();
   if (b.dataset.t === 'settings') loadSettings();
 });
-$('#stream').src = '/stream.mjpg';
+$('#stream').src = cq('/stream.mjpg');
 if (location.hash) { const b = document.querySelector(`#tabs button[data-t="${location.hash.slice(1)}"]`); if (b) setTimeout(() => b.click(), 0); }
 
 // websocket
@@ -176,13 +188,29 @@ function connect() {
   const ws = new WebSocket((location.protocol === 'https:' ? 'wss://' : 'ws://') + location.host + '/ws');
   ws.onmessage = e => {
     const m = JSON.parse(e.data);
-    if (m.t === 'status') { ST = m.status; SIZE = ST.camera.size; renderStatus(); }
+    if (m.t === 'status' && !CAM) { ST = m.status; SIZE = ST.camera.size; renderStatus(); syncCams(); }
     if (m.t === 'event' || m.t === 'event_update') upsertEvent(m.event);
   };
   ws.onclose = () => { $('#stat').textContent = 'disconnected'; setTimeout(connect, 2000); };
 }
 connect();
 
+setInterval(() => { if (CAM) api(cq('/api/status')).then(st => { ST = st; SIZE = st.camera.size; renderStatus(); syncCams(); }).catch(() => {}); }, 1000);
+function syncCams() {
+  const sel = $('#camSel'), cams = (ST && ST.cameras) || [];
+  sel.hidden = cams.length < 2;
+  const key = cams.map(c => c.id + c.name).join('|');
+  if (sel.dataset.key !== key) {
+    sel.dataset.key = key;
+    sel.innerHTML = cams.map(c => `<option value="${esc(c.id)}">${esc(c.name)}</option>`).join('');
+  }
+  if (CAM && !cams.some(c => c.id === CAM)) CAM = '';
+  sel.value = CAM || (cams[0] && cams[0].id) || '';
+}
+$('#camSel').onchange = () => {
+  CAM = $('#camSel').value; try { localStorage.setItem('watch.cam', CAM); } catch (e) {}
+  $('#stream').src = cq('/stream.mjpg?t=' + Date.now()); refreshFrame('#cframe'); refreshFrame('#zframe'); renderCal(); loadSettings();
+};
 function renderStatus() {
   const p = ST.pipeline, r = ST.robot, c = ST.calibration;
   $('#stat').textContent = `${p.fps} fps · cpu ${p.cpu_pct_watch ?? '-'}% + ffmpeg ${p.cpu_pct_ffmpeg ?? '-'}% · ${ST.camera.running ? 'running' : 'stopped'}`;
@@ -232,7 +260,7 @@ window.cancelRobot = id => post(`/api/events/${id}/cancel`, {});
 loadEvents();
 
 // frames + overlays
-function refreshFrame(sel) { const im = $(sel); im.onload = () => drawOverlays(); im.src = '/frame.jpg?' + Date.now(); }
+function refreshFrame(sel) { const im = $(sel); im.onload = () => drawOverlays(); im.src = cq('/frame.jpg?t=' + Date.now()); }
 function canvasFor(img, cv) { cv.width = img.clientWidth; cv.height = img.clientHeight; return cv.getContext('2d'); }
 function toFull(ev, cv) { const r = cv.getBoundingClientRect(); return [(ev.clientX - r.left) / r.width * SIZE[0], (ev.clientY - r.top) / r.height * SIZE[1]]; }
 
@@ -251,7 +279,7 @@ window.setPt = (i, k, v) => { PTS[i][k] = v === '' ? null : parseFloat(v); drawM
 window.delPt = i => { PTS.splice(i, 1); SEL = -1; renderPts(); };
 $('#cover').onclick = ev => {
   const [u, v] = toFull(ev, $('#cover'));
-  if ($('#cTest').checked) { post('/api/ground', {u, v}).then(g => $('#cTestOut').textContent = g ? `(${g.x.toFixed(2)}, ${g.y.toFixed(2)}) ${g.frame}` : 'no calibration / above horizon'); return; }
+  if ($('#cTest').checked) { post(cq('/api/ground'), {u, v}).then(g => $('#cTestOut').textContent = g ? `(${g.x.toFixed(2)}, ${g.y.toFixed(2)}) ${g.frame}` : 'no calibration / above horizon'); return; }
   PTS.push([u, v, null, null]); SEL = PTS.length - 1; renderPts();
 };
 $('#cRefresh').onclick = () => refreshFrame('#cframe');
@@ -259,14 +287,14 @@ $('#cClear').onclick = () => { PTS = []; SEL = -1; renderPts(); };
 $('#cSolve').onclick = () => {
   const ok = PTS.filter(p => p[2] != null && p[3] != null);
   if (ok.length < 4) return alert('need 4 or more points with x and y');
-  post('/api/calibration/manual', {points: ok, frame: $('#cFrame').value, map: MAP && MAP.name}).then(r => { if (!r.ok) alert(r.reason); renderCal(); });
+  post(cq('/api/calibration/manual'), {points: ok, frame: $('#cFrame').value, map: MAP && MAP.name}).then(r => { if (!r.ok) alert(r.reason); renderCal(); });
 };
 function renderCal() {
-  api('/api/calibration').then(c => {
+  api(cq('/api/calibration')).then(c => {
     $('#calnow').innerHTML = c ? `current: ${c.method} (${c.kind}) · ${c.n} ${c.kind === 'pinhole' ? 'sightings' : 'points'} · residual ${c.residual_m ?? 'n/a (4 points)'} m` +
       (c.residual_px != null ? ` / ${c.residual_px} px` : '') + ` · frame ${c.frame}${c.map_name ? ' (' + esc(c.map_name) + ')' : ''}` +
       (c.camera_center ? ` · camera at (${c.camera_center.join(', ')}) · HFOV ${c.hfov_deg}°` : '') +
-      ` <button class="b" onclick="fetch('/api/calibration',{method:'DELETE'}).then(renderCal)">Delete</button>` : 'not calibrated: events will have no ground point';
+      ` <button class="b" onclick="fetch(cq('/api/calibration'),{method:'DELETE'}).then(renderCal)">Delete</button>` : 'not calibrated: events will have no ground point';
   });
 }
 function drawOverlays() {
@@ -315,7 +343,7 @@ $('#map').onclick = ev => {
 };
 
 // tag calibration
-const tag = a => post('/api/calibration/tag', {action: a});
+const tag = a => post(cq('/api/calibration/tag'), {action: a});
 $('#tagStart').onclick = () => tag('start').then(r => { if (!r.ok) alert(r.reason); });
 $('#tagStop').onclick = () => tag('stop');
 $('#tagSolve').onclick = () => tag('solve').then(r => {
@@ -340,12 +368,12 @@ window.renderZones = renderZones;
 $('#zover').onclick = ev => { const r = ev.target.getBoundingClientRect(); DRAFT.push([+((ev.clientX - r.left) / r.width).toFixed(4), +((ev.clientY - r.top) / r.height).toFixed(4)]); drawOverlays(); };
 $('#zUndo').onclick = () => { DRAFT.pop(); drawOverlays(); };
 $('#zClose').onclick = () => { if (DRAFT.length < 3) return alert('3 or more points'); ZONES.push({name: $('#zName').value || 'zone', kind: $('#zKind').value, points: DRAFT}); DRAFT = []; renderZones(); };
-$('#zSave').onclick = () => post('/api/config', {zones: ZONES}).then(() => refreshFrame('#zframe'));
+$('#zSave').onclick = () => post(cq('/api/config'), {zones: ZONES}).then(() => refreshFrame('#zframe'));
 $('#zRefresh').onclick = () => refreshFrame('#zframe');
 
 // settings
 function loadSettings() {
-  api('/api/config').then(c => {
+  api(cq('/api/config')).then(c => {
     CFG = c; ZONES = c.zones || []; renderZones();
     $('#dMode').value = c.dispatch.mode; $('#dLabels').value = (c.dispatch.armed_labels || []).join(', ');
     $('#dClaude').checked = c.dispatch.require_claude; $('#dCool').value = c.dispatch.cooldown_s;
@@ -361,6 +389,18 @@ $('#sSave').onclick = () => post('/api/config', {
   events: {retention_days: +$('#sRet').value},
 }).then(() => { $('#sMsg').textContent = 'saved'; setTimeout(() => $('#sMsg').textContent = '', 2000); });
 loadSettings();
+function loadCams() {
+  api('/cameras').then(r => { $('#camList').innerHTML = r.cameras.map(c => `<div>${esc(c.name)} <span class="muted">${esc(c.id)} · ${esc(c.source)} · ${c.live ? 'live' : 'no signal'}${c.calibrated ? ' · calibrated' : ''}${c.error ? ' · ' + esc(c.error) : ''}</span> ${r.cameras.length > 1 ? `<button class="b" onclick="delCam('${esc(c.id)}')">Remove</button>` : ''}</div>`).join(''); });
+}
+window.delCam = id => fetch('/cameras/' + encodeURIComponent(id), {method: 'DELETE'}).then(loadCams);
+$('#ncAdd').onclick = () => post('/cameras/add', {name: $('#ncName').value, source: $('#ncSrc').value.trim()}).then(r => {
+  if (r.error) return alert(r.error); $('#ncName').value = $('#ncSrc').value = ''; loadCams(); });
+$('#ncFind').onclick = () => { $('#ncFound').textContent = 'looking (3 s)...'; api('/cameras/discover').then(d => {
+  const rows = [...d.avfoundation.map(a => `<div>USB/built-in: ${esc(a.name)} ${a.used ? '(in use)' : `<button class="b" onclick="$('#ncName').value='${esc(a.name)}';$('#ncSrc').value='${esc(a.source)}'">Use</button>`}</div>`),
+    ...d.onvif.map(o => `<div>ONVIF: ${esc(o.name || o.hardware || o.host)} at ${esc(o.host)} ${o.used ? '(in use)' : `<span class="muted">enter its RTSP URL: ${esc(o.hint)}</span>`}</div>`),
+    ...d.mdns.map(m => `<div>mDNS ${esc(m.type)}: ${esc(m.name)}</div>`)];
+  $('#ncFound').innerHTML = rows.join('') || 'nothing found'; }); };
+document.querySelector('#tabs button[data-t="settings"]').addEventListener('click', loadCams);
 </script>
 </body>
 </html>

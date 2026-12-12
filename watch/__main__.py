@@ -16,7 +16,7 @@ from aiohttp import web
 
 from .config import Config
 from .events import EventStore
-from .pipeline import Pipeline
+from .pipeline import Pipeline, SharedDetector
 from .robots import make_robot
 from .server import App
 from .sources import avf_devices, open_source
@@ -81,11 +81,21 @@ def main(argv=None):
     store = EventStore(data / "events", retention_days=float(cfg["events"]["retention_days"]))
     robot = None if a.no_robot else make_robot(cfg["robot"]) if (cfg["robot"].get("state_url") or
                                                                 cfg["robot"].get("dispatch_url")) else None
-    pipe = Pipeline(cfg, lambda: open_source(cam["source"], fps=cam["fps"], size=tuple(cam["size"]), loop=True),
-                    robot=robot)
-    app = App(cfg, pipe, store, robot)
+    cams = cfg.cameras()  # v0.1 configs (one `camera`) read as a list of one
+    if a.source:  # --source replaces the first camera's source (one-camera use)
+        cfg.update_camera(cams[0]["id"], {"source": a.source})
+    shared = SharedDetector()  # one model for all cameras, loaded on the first motion anywhere
+
+    def pipe_factory(view):
+        def src():
+            c = view["camera"]
+            return open_source(c["source"], fps=c["fps"], size=tuple(c["size"]), loop=True)
+        return Pipeline(view, src, robot=robot, detector=shared)
+
+    app = App(cfg, store=store, robot=robot, pipe_factory=pipe_factory)
     srv = cfg["server"]
-    print(f"Watch UI: http://{srv['host']}:{srv['port']}/  (source {cam['source']})", flush=True)
+    print(f"Watch UI: http://{srv['host']}:{srv['port']}/  (cameras: "
+          f"{', '.join(c['name'] + ' = ' + str(c['source']) for c in cfg.cameras())})", flush=True)
     web.run_app(app.make_app(), host=srv["host"], port=int(srv["port"]), print=None)
 
 

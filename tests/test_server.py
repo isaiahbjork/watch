@@ -120,8 +120,8 @@ def test_hub_camera_contract_shapes(tmp_path):
         app, store = make(tmp_path, camera={"warmup_s": 0, "name": "Side Yard"})
         async with TestClient(TestServer(app.make_app())) as cl:
             info = app.camera_info()
-            assert info["id"] == "watch-side-yard" and info["source_url"].endswith("/video.mjpeg")
-            assert info["events_url"].endswith("/hub/events") and info["calibrated"] is False
+            assert info["id"] == "watch-side-yard" and "/video.mjpeg?camera=watch-side-yard" in info["source_url"]
+            assert "/hub/events?camera=watch-side-yard" in info["events_url"] and info["calibrated"] is False
             assert info["meta"] == {"rules_active": 0}  # v1.2: uncalibrated = no pose/footprint
             ws = await cl.ws_connect("/hub/events")
             await asyncio.sleep(0.05)
