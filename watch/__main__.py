@@ -30,6 +30,8 @@ def main(argv=None):
     p.add_argument("--host")
     p.add_argument("--port", type=int)
     p.add_argument("--detector", choices=("dfine", "motion"))
+    p.add_argument("--hub", help="Heel hub base URL, e.g. http://127.0.0.1:8766: pose feed (viewer) + register this "
+                   "camera so the hub's cockpit/app show it. Dispatch stays off unless --hub-dispatch is given.")
     p.add_argument("--hub-state", help="Heel hub WS for the robot pose (read-only), e.g. ws://127.0.0.1:8766/ws")
     p.add_argument("--hub-dispatch", help="Heel hub WS for tasks (role watch); omit = dispatch off")
     p.add_argument("--hub-role", choices=("watch", "pilot"))
@@ -57,6 +59,10 @@ def main(argv=None):
         o["server"]["port"] = a.port
     if a.detector:
         o["detector"]["kind"] = a.detector
+    if a.hub:
+        base = a.hub.rstrip("/")
+        o["robot"]["state_url"] = base.replace("http://", "ws://").replace("https://", "wss://") + "/ws"
+        o["robot"]["register_camera"] = True
     if a.hub_state is not None:
         o["robot"]["state_url"] = a.hub_state
     if a.hub_dispatch is not None:

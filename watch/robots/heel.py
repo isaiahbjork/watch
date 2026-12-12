@@ -269,8 +269,8 @@ class HeelAdapter(RobotAdapter):
             return None
         return url.replace("ws://", "http://").replace("wss://", "https://").rsplit("/ws", 1)[0]
 
-    async def register_loop(self, info_fn, every_s: float = 30.0):
-        """POST /cameras/register every `every_s` (the hub forgets cameras on restart). A hub without the endpoint
+    async def register_loop(self, info_fn, every_s: float = 10.0):
+        """POST /cameras/register every `every_s` (the hub forgets cameras on restart; cheap: the hub keeps its puller). A hub without the endpoint
         (404/405) is noted once in status and retried at the same slow rate."""
         base = self._http_base()
         while base:
