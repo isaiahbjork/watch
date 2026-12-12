@@ -1,0 +1,24 @@
+Watch
+Copyright 2026 Isaiah Bjorklund
+
+This product is licensed under the Apache License, Version 2.0 (see LICENSE).
+
+Third-party material and dependencies:
+
+D-FINE (Peng et al. 2024), https://github.com/Peterande/D-FINE, Apache-2.0.
+  Watch downloads (once, pinned commit + sha256) the ONNX export onnx-community/dfine-nano-coco-ONNX of
+  ustc-community/dfine-nano-coco (the Hugging Face conversion of the authors' dfine_n_coco.pth), Apache-2.0.
+  The weights are not shipped in this repository.
+
+Heel (Isaiah Bjorklund), Apache-2.0: the first robot adapter talks to Heel's hub over its HTTP/WebSocket API.
+  Heel's navigation builds on DimOS (dimensionalOS/dimos, https://github.com/dimensionalOS/dimos, Copyright
+  Dimensional Inc., Apache-2.0). Watch does not import or vendor DimOS or Heel code.
+
+ByteTrack (Zhang et al. 2022) and SORT: the tracker in watch/tracker.py follows their idea (greedy IoU
+  association); written from scratch, no code copied.
+
+Runtime dependencies (installed by pip, not vendored): OpenCV (Apache-2.0; includes the aruco/AprilTag
+  detector), onnxruntime (MIT), NumPy (BSD-3-Clause), aiohttp (Apache-2.0), anthropic (MIT), Pillow (MIT-CMU).
+ffmpeg is called as an external program (LGPL/GPL depending on the build) and is not bundled.
+
+Test fixture tests/fixtures/chelsea.png: "Chelsea the cat" from scikit-image, CC0 (Stefan van der Walt).

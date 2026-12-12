@@ -1,0 +1,31 @@
+[project]
+name = "watch-cam"
+version = "0.1.0"
+description = "Turn a fixed camera into an agentic security camera for robots: detect, locate on the ground, dispatch a robot to look."
+readme = "README.md"
+license = "Apache-2.0"
+authors = [{ name = "Isaiah Bjorklund" }]
+requires-python = ">=3.10"
+dependencies = [
+  "numpy>=1.26",
+  "opencv-python-headless>=4.8",
+  "onnxruntime>=1.17",
+  "aiohttp>=3.9",
+  "anthropic>=0.70",
+  "pillow>=10",
+]
+
+[project.optional-dependencies]
+test = ["pytest>=8"]
+
+[project.scripts]
+watch-cam = "watch.__main__:main"
+
+[tool.setuptools.packages.find]
+include = ["watch*"]
+
+[tool.setuptools.package-data]
+watch = ["web/*"]
+
+[tool.pytest.ini_options]
+testpaths = ["tests"]
