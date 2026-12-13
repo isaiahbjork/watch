@@ -54,8 +54,11 @@ def test_create_with_claude_persist_expire(tmp_path):
     assert [x["id"] for x in again.listing()] == [rule["id"]] and again.labels() == {"person"}
     clock["now"] = datetime(2026, 12, 13, 0, 0, 1)  # after midnight: listed, not active
     assert again.listing()[0]["active"] is False and again.labels() == set()
-    clock["now"] = datetime(2026, 12, 14, 1, 0, 0)  # a day later: dropped
-    assert again.listing() == []
+    clock["now"] = datetime(2026, 12, 14, 1, 0, 0)  # a day later: still saved, not active
+    assert again.listing()[0]["active"] is False
+    # switching it on makes it active now, with no end
+    on = again.set_enabled(again.listing()[0]["id"], True)
+    assert on["active"] is True and on["active_until"] is None and again.labels()
 
 
 def test_candidates_label_camera_cooldown(tmp_path):

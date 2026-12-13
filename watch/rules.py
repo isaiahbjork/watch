@@ -171,12 +171,8 @@ class Rules:
     def listing(self) -> list[dict]:
         now = self._now()
         with self._lock:
-            keep = [r for r in self.rules
-                    if not (_parse(r.get("active_until")) and _parse(r["active_until"]) < now - timedelta(days=1))]
-            if len(keep) != len(self.rules):
-                self.rules = keep
-                self._save()
-            return [{**r, "active": self.is_active(r, now)} for r in keep]
+            # saved rules stay until the user deletes them (an ended window shows as not active, toggle on revives it)
+            return [{**r, "active": self.is_active(r, now)} for r in self.rules]
 
     def active(self) -> list[dict]:
         return [r for r in self.listing() if r["active"]]
@@ -237,6 +233,10 @@ class Rules:
             hit = next((r for r in self.rules if r["id"] == rid), None)
             if hit is not None:
                 hit["enabled"] = bool(on)
+                if on and not self.is_active(hit):
+                    # on means on: a time window that has passed (or not started) never keeps a rule the user just
+                    # switched on from firing; it runs from now until switched off (12-13: "today" rule stuck off)
+                    hit["active_from"], hit["active_until"] = _iso(self._now()), None
                 self._save()
         if hit is not None and self.on_change:
             self.on_change()
