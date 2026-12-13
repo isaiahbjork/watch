@@ -21,6 +21,14 @@
     POST /api/ground               {u, v} -> ground point (full-res px)
     GET  /api/robot/map            the hub's map cloud thinned for a top-down click map (read-only proxy)
     WS   /ws                       {"t":"event"|"event_update"|"status", ...}
+    POST /api/detect?labels=person&min_conf=0.4   body = one JPEG -> {w, h, ms, boxes:[{label, conf, box}]}: the
+                                   D-FINE detector on someone else's frame (the hub's dog / rider cameras, go2live
+                                   12-13); its own model instance, so the camera pipelines never wait on it
+
+Live updates (go2live 12-13): while a dispatch job runs (robot.live_job()), every newer event with the job's label
+from ANY camera (the same camera too, no rule cooldown, no rule judging) and the evented tracks' "still in view" /
+"left the view" updates with their direction of travel go to that job (robot.update), at most one per camera per
+LIVE_FWD_S ("left the view" always).
 
 Many cameras, one process: camera-specific routes take ?camera=<id> (hub id "watch-<key>" or the key), default the
 first camera. GET /cameras (list), POST /cameras/add {name, source} (runtime, persisted), DELETE /cameras/{id},
@@ -40,6 +48,7 @@ from .geometry import cal_from_dict, solve_homography
 from .vision import ClaudeJudge
 
 log = logging.getLogger("watch.server")
+LIVE_FWD_S = 10.0  # live updates to a running dispatch job: at most one per camera this often ("left" always goes)
 WEB = Path(__file__).with_name("web")
 
 
@@ -93,11 +102,17 @@ class App:
         self.loop: asyncio.AbstractEventLoop | None = None
         self._last_auto: dict[str, float] = {}
         self._rule_try: dict[str, float] = {}
+        self._live_fwd: dict[str, float] = {}  # camera id -> last live update sent to a running job
+        self._det = None  # /api/detect's own detector (loaded on first use)
+        self._det_lock = asyncio.Lock()
+        for cam in self.cams.values():
+            cam.pipe.on_track = self._track_cb(cam)
         self._rules_changed()
 
     def _add_cam(self, key, view) -> Cam:
         cam = Cam(key, view, self.pipe_factory(view))
         cam.pipe.on_event = self._on_event_thread
+        cam.pipe.on_track = self._track_cb(cam)
         self.cams[cam.id] = cam
         return cam
 
@@ -130,6 +145,8 @@ class App:
 
     async def _after_event(self, d, snapshot):
         await self._broadcast({"t": "event", "event": d})
+        if await self._forward_live(d):
+            return  # a job for this label is running: live news for it, no rule / Claude check / second dispatch
         if self.judge.enabled:
             v = await asyncio.get_running_loop().run_in_executor(
                 None, self.judge.judge, snapshot, d["box"], d["label"],
@@ -139,6 +156,81 @@ class App:
                 await self._broadcast({"t": "event_update", "event": d})
         await self._run_rules(d, snapshot)
         await self._maybe_auto_dispatch(d)
+
+    def _track_cb(self, cam: Cam):
+        def on_track(ev_id, info):  # pipeline thread
+            if self.loop:
+                asyncio.run_coroutine_threadsafe(self._after_track(ev_id, info), self.loop)
+        return on_track
+
+    async def _after_track(self, ev_id, info):
+        old = self.store.get(ev_id)
+        if old is None:
+            return
+        d = self.store.update(ev_id, last_seen=info, motion=info.get("motion") or old.get("motion")) or old
+        await self._broadcast({"t": "event_update", "event": d})
+        await self._forward_live(d, info)
+
+    async def _forward_live(self, d, info=None) -> bool:
+        """A running dispatch job + an event (info None) or a track update (info) with the job's label -> live
+        update to the job. True = handled (also when rate-limited). The job's own event is the task: not resent."""
+        r = self.robot
+        job = r.live_job() if r is not None and hasattr(r, "live_job") else None
+        if not job or d.get("label") != job.get("label"):
+            return False
+        if info is None and d.get("id") == job.get("event"):
+            return False
+        cam = self.cam_of_event(d)
+        now = time.time()
+        left = info is not None and info.get("state") == "left"
+        if not left and now - self._live_fwd.get(cam.id, 0.0) < LIVE_FWD_S:
+            return True
+        self._live_fwd[cam.id] = now
+        acc = None
+        cal = cam.pipe.cal
+        if cal is not None and cal.residual_m is not None:
+            acc = max(0.3, 3 * cal.residual_m)
+        try:
+            res = await r.update(job, {**d, "camera": cam.name}, info, accuracy_m=acc,
+                                 snapshot_url=f"/cameras/{cam.id}/events/{d['id']}.jpg")
+            log.info("live update to %s from %s (%s): %s", job.get("task_id"), cam.id,
+                     (info or {}).get("state") or "event", res.get("status"))
+        except Exception:
+            log.warning("live update failed", exc_info=True)
+        return True
+
+    async def api_detect(self, req):
+        """One JPEG -> boxes (a second D-FINE instance, 2 threads: the camera pipelines never queue behind it)."""
+        import cv2
+        import numpy as np
+        if self.cfg["detector"].get("kind") == "motion":
+            return web.json_response({"error": "detector is motion-only"}, status=503)
+        body = await req.read()
+        try:
+            min_conf = float(req.query.get("min_conf", 0.4))
+        except ValueError:
+            min_conf = 0.4
+        labels = {x for x in (req.query.get("labels") or "").split(",") if x}
+        loop = asyncio.get_running_loop()
+
+        def run():
+            img = cv2.imdecode(np.frombuffer(body, np.uint8), cv2.IMREAD_COLOR)
+            if img is None:
+                return None
+            if self._det is None:
+                from .detector import DFineDetector
+                self._det = DFineDetector(min_confidence=0.3, threads=2, labels=None)
+            boxes = self._det.detect(img)
+            return img.shape[1], img.shape[0], boxes
+        async with self._det_lock:
+            t0 = time.monotonic()
+            out = await loop.run_in_executor(None, run)
+        if out is None:
+            return web.json_response({"error": "body is not an image"}, status=400)
+        w, h, boxes = out
+        return web.json_response({"w": w, "h": h, "ms": round((time.monotonic() - t0) * 1e3, 1), "boxes": [
+            {"label": b.label, "conf": round(b.confidence, 3), "box": b.as_list()} for b in boxes
+            if b.confidence >= min_conf and (not labels or b.label in labels)]})
 
     # rules (contract v1.1) ---------------------------------------------------------------------------------
     def _rules_changed(self):
@@ -672,6 +764,7 @@ class App:
         r.add_get("/video.mjpeg", self.video)
         r.add_get("/hub/events", self.hub_events_ws)
         r.add_get("/api/status", self.api_status)
+        r.add_post("/api/detect", self.api_detect)
         r.add_get("/api/events", self.api_events)
         r.add_get("/api/events/{id}", self.api_event)
         r.add_post("/api/events/{id}/dispatch", self.api_dispatch)

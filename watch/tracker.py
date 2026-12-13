@@ -23,6 +23,14 @@ class Track:
     best_conf: float = 0.0
     evented: bool = False  # an event was already raised for this track
     labels: dict = field(default_factory=dict)
+    # (t, box centre u, v, foot u, v) per sighting, newest last (bounded): direction of travel (watch.motion_of)
+    path: list = field(default_factory=list)
+    event_id: str | None = None  # the event raised for this track
+    last_update: float = 0.0  # time of the last live update sent for it
+
+    def add_point(self, t: float, b: Box, keep: int = 40) -> None:
+        self.path.append((t, (b.x0 + b.x1) / 2.0, (b.y0 + b.y1) / 2.0, b.foot[0], b.foot[1]))
+        del self.path[:-keep]
 
     @property
     def label(self) -> str:
@@ -33,9 +41,11 @@ class Tracker:
     def __init__(self, max_age_s: float = 3.0, min_iou: float = 0.2, max_jump_frac: float = 1.5):
         self.max_age_s, self.min_iou, self.max_jump_frac = max_age_s, min_iou, max_jump_frac
         self.tracks: list[Track] = []
+        self.ended: list[Track] = []  # tracks dropped by the last update (unseen > max_age_s)
         self._ids = itertools.count(1)
 
     def update(self, boxes: list[Box], t: float) -> list[Track]:
+        self.ended = [tr for tr in self.tracks if t - tr.last_t > self.max_age_s]
         self.tracks = [tr for tr in self.tracks if t - tr.last_t <= self.max_age_s]
         pairs = []
         for i, b in enumerate(boxes):
@@ -63,10 +73,12 @@ class Tracker:
             tr.box, tr.last_t, tr.hits = boxes[i], t, tr.hits + 1
             tr.best_conf = max(tr.best_conf, boxes[i].confidence)
             tr.labels[boxes[i].label] = tr.labels.get(boxes[i].label, 0) + 1
+            tr.add_point(t, boxes[i])
             seen.append(tr)
         for i, b in enumerate(boxes):
             if i not in used_b:
                 tr = Track(next(self._ids), b, t, t, best_conf=b.confidence, labels={b.label: 1})
+                tr.add_point(t, b)
                 self.tracks.append(tr)
                 seen.append(tr)
         return seen

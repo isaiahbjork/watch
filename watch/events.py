@@ -1,7 +1,9 @@
 """Events and their local store.
 
 An event: {id, time, ts, camera, label, description, confidence, box [x0, y0, x1, y1] (full-res px), foot [u, v],
-ground {x, y, frame, map} | null, track, snapshot (URL path), vision {...} | null, dispatch {...} | null}.
+ground {x, y, frame, map} | null, track, snapshot (URL path), vision {...} | null, dispatch {...} | null,
+motion {entered_from, heading_to, vx_px_s, vy_px_s, speed_px_s, span_s, ground_v?} | null (watch/travel.py),
+last_seen {ts, state "moving"|"left", box, foot, ground, motion} once the track was followed after the event}.
 
 Store: <data>/events/events.jsonl (append-only index) + <data>/events/snap/<id>.jpg. Snapshots are the only images
 Watch writes; exclude zones are blacked out before writing. Retention: files older than `retention_days` are
@@ -33,6 +35,7 @@ class Event:
     description: str = ""
     vision: dict | None = None
     dispatch: dict | None = None
+    motion: dict | None = None  # direction of travel (watch/travel.py); updated while the track lives
     id: str = field(default_factory=lambda: time.strftime("%Y%m%d-%H%M%S-") + uuid.uuid4().hex[:6])
     ts: float = field(default_factory=time.time)
 

@@ -26,11 +26,28 @@ from pathlib import Path
 import aiohttp
 
 from ..geometry import Pose4
+from ..travel import describe
 from .base import PoseBuffer, RobotAdapter, RobotPose
 
 log = logging.getLogger("watch.heel")
 
 FINAL = ("done", "failed", "cancelled")
+LIVE_JOB_S = 1800.0  # a job not finished this long after it was sent is not live any more (lost final event)
+
+
+def _clock(ts) -> str:
+    return time.strftime("%H:%M:%S", time.localtime(float(ts)))
+
+
+def _moving(motion: dict | None, vel_odom=None) -> str:
+    """Direction of travel for a task / update text ("" when unknown)."""
+    s = describe(motion)
+    if not s:
+        return ""
+    if vel_odom is not None and math.hypot(*vel_odom) >= 0.1:
+        s += f"; on your odom map ~{math.hypot(*vel_odom):.1f} m/s toward heading " \
+             f"{math.degrees(math.atan2(vel_odom[1], vel_odom[0])):.0f} deg"
+    return " Moving: " + s + "."
 
 
 def task_text(event: dict, odom_xy, map_xy, map_name, accuracy_m) -> str:
@@ -42,7 +59,7 @@ def task_text(event: dict, odom_xy, map_xy, map_name, accuracy_m) -> str:
     acc = f" Position accuracy is about +/-{accuracy_m:.1f} m and only holds for things standing on the ground." \
         if accuracy_m else " The position is only right for things standing on the ground."
     return (f"Watch camera '{event.get('camera', 'camera')}' saw {desc} ({event.get('label')}, "
-            f"confidence {event.get('confidence', 0):.2f}) {age} s ago at {where}.{acc} "
+            f"confidence {event.get('confidence', 0):.2f}) {age} s ago at {where}.{acc}{_moving(event.get('motion'))} "
             "Go and look there, then report what you see. Follow your normal safety rules; if it is a person, "
             "stop at a polite distance (2 m or more) and only look.")
 
@@ -59,8 +76,39 @@ def rule_task_text(rule, event, odom_xy, map_xy, map_name, accuracy_m, snapshot_
     else:
         where = f"in view of camera '{event.get('camera', 'camera')}' (not calibrated: position unknown)"
     snap = f" [snapshot {snapshot_url}]" if snapshot_url else ""
-    return (f"Watch rule '{rule['text']}': {desc} {where}{snap}. Go photograph it and report. Follow your normal "
+    return (f"Watch rule '{rule['text']}': {desc} {where}{snap}.{_moving(event.get('motion'))} Go photograph it and "
+            "report. Follow your normal "
             "safety rules; if it is a person, stay 2 m or more away and only look.")
+
+
+def update_text(event: dict, info: dict | None, odom_xy, map_xy, map_name, accuracy_m, snapshot_url,
+                vel_odom=None) -> str:
+    """Live update for a running job (go2live 12-13): a newer event (info None) or the track's "moving" / "left"
+    update (info), with where and the direction of travel."""
+    cam, label = event.get("camera", "camera"), event.get("label") or "thing"
+    if info is None:
+        head = f"Watch camera '{cam}' saw a {label} at {_clock(event.get('ts', time.time()))} (event {event.get('id')})"
+        motion = event.get("motion")
+    elif info.get("state") == "left":
+        edge = info.get("exit_edge")
+        when = _clock(float(info.get("ts") or time.time()) - float(info.get("seen_ago_s") or 0))
+        head = (f"Watch camera '{cam}': the {label} of event {event.get('id')} LEFT its view "
+                + (f"over the {edge} edge" if edge else "mid-frame (hidden behind something?)") + f", last seen {when}")
+        motion = info.get("motion")
+    else:
+        head = f"Watch camera '{cam}': the {label} of event {event.get('id')} is still in view at " \
+               f"{_clock(info.get('ts') or time.time())}"
+        motion = info.get("motion")
+    if odom_xy is not None:
+        where = f", at about ({odom_xy[0]:.1f}, {odom_xy[1]:.1f}) in your odom frame"
+        if map_xy is not None and map_name:
+            where += f" (map '{map_name}': ({map_xy[0]:.1f}, {map_xy[1]:.1f}))"
+        if accuracy_m:
+            where += f", +/-{accuracy_m:.1f} m"
+    else:
+        where = " (camera not calibrated: position unknown)"
+    snap = f" [snapshot {snapshot_url}]" if snapshot_url and info is None else ""
+    return f"{head}{where}.{_moving(motion, vel_odom)}{snap}"
 
 
 class HeelAdapter(RobotAdapter):
@@ -278,7 +326,8 @@ class HeelAdapter(RobotAdapter):
                 else:
                     text = task_text(event, odom_xy, map_xy, self.map_name, accuracy_m)
                 d = {"status": "sent", "robot": self.name, "task_id": tid, "text": text, "sent_ts": time.time(),
-                     "odom": None if odom_xy is None else [round(odom_xy[0], 3), round(odom_xy[1], 3)], "log": []}
+                     "odom": None if odom_xy is None else [round(odom_xy[0], 3), round(odom_xy[1], 3)], "log": [],
+                     "label": event.get("label"), "event": event["id"], "chat": f"watch-{event['id']}", "updates": 0}
                 if rule:
                     d["rule"] = rule["id"]
                 self._dispatch[tid], self._watchers[tid] = d, on_update
@@ -288,6 +337,50 @@ class HeelAdapter(RobotAdapter):
             self.last_error = f"dispatch: {e}"
             return {"status": "failed", "robot": self.name, "task_id": tid, "reason": str(e)[:200]}
         return dict(d)
+
+    def live_job(self) -> dict | None:
+        """The newest dispatch job that has not ended (sent / working, sent < LIVE_JOB_S ago), else None."""
+        now = time.time()
+        live = [d for d in self._dispatch.values() if d.get("status") in ("sent", "working")
+                and now - float(d.get("sent_ts") or 0) < LIVE_JOB_S]
+        return max(live, key=lambda d: d["sent_ts"]) if live else None
+
+    def _vel_odom(self, motion: dict | None):
+        g = (motion or {}).get("ground_v")
+        if not g:
+            return None
+        if g.get("frame") == "M":
+            if self.T_M_odom is None:
+                return None
+            inv = self.T_M_odom.inverse()
+            a, b = inv.apply([0.0, 0.0, 0.0]), inv.apply([g["vx"], g["vy"], 0.0])
+            return float(b[0] - a[0]), float(b[1] - a[1])
+        return float(g["vx"]), float(g["vy"])
+
+    async def update(self, job: dict, event: dict, info: dict | None, accuracy_m: float | None = None,
+                     snapshot_url: str | None = None) -> dict:
+        """Live news for a running job: `agent_task` with `update: true` (the hub forwards it to the job as a
+        watch_update and never starts a task from it)."""
+        g = (info or {}).get("ground") or event.get("ground")
+        try:
+            odom_xy, map_xy = self.to_odom(g) if g else (None, None)
+        except RuntimeError:
+            odom_xy, map_xy = None, None
+        motion = (info or {}).get("motion") if info is not None else event.get("motion")
+        text = update_text(event, info, odom_xy, map_xy, self.map_name, accuracy_m, snapshot_url,
+                           vel_odom=self._vel_odom(motion))
+        job["updates"] = int(job.get("updates") or 0) + 1
+        uid = f"{job['task_id']}-u{job['updates']}"
+        try:
+            async with self._dlock:
+                ws = await self._dispatch_ws()
+                await ws.send_str(json.dumps({"t": "agent_task", "id": uid, "chat": job.get("chat"), "text": text,
+                                              "update": True}))
+        except Exception as e:
+            self.last_error = f"update: {e}"
+            return {"status": "failed", "reason": str(e)[:200]}
+        job["log"] = (job.get("log") or [])[-40:] + [{"kind": "update", "text": text[:400], "ts": time.time()}]
+        return {"status": "sent", "id": uid, "text": text}
 
     # camera registration (brief "External cameras" v1) ----------------------------------------------------
     def _http_base(self) -> str | None:

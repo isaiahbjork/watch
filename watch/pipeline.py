@@ -20,6 +20,7 @@ from .geometry import Pose4, TagMount, TagSample, cal_from_dict, solve_from_tags
 from .motion import MotionGate, crop_for_detector
 from .tags import TagDetector
 from .tracker import Tracker
+from .travel import describe, motion_of
 from .zones import point_watched, redact, watch_mask
 
 log = logging.getLogger("watch.pipeline")
@@ -40,6 +41,19 @@ def _cpu_seconds(pid: int) -> float | None:
         return secs
     except ValueError:
         return None
+
+
+def _edge_of(b: Box, size) -> str | None:
+    """The frame edge the last box touched (it walked out there), else None (it vanished mid-frame: hidden)."""
+    from .travel import _edge_near
+    W, H = size
+    if b.x0 <= 0.03 * W:
+        return "left"
+    if b.x1 >= 0.97 * W:
+        return "right"
+    if b.y1 >= 0.97 * H:
+        return "bottom"
+    return _edge_near((b.x0 + b.x1) / 2, (b.y0 + b.y1) / 2, W, H, frac=0.08)
 
 
 class TagCollector:
@@ -148,11 +162,13 @@ class SharedDetector:
 
 
 class Pipeline:
-    def __init__(self, cfg, source_factory, robot=None, on_event=None, detector=None):
+    def __init__(self, cfg, source_factory, robot=None, on_event=None, detector=None, on_track=None):
         self.cfg = cfg
         self.source_factory = source_factory
         self.robot = robot
         self.on_event = on_event
+        # on_track(event_id, info): the evented track moved on / left the view (direction of travel, go2live 12-13)
+        self.on_track = on_track
         self._detector = detector
         self.motion = MotionGate(**{k: v for k, v in cfg["motion"].items()
                                     if k in ("work_width", "min_area_frac", "var_threshold")})
@@ -353,6 +369,9 @@ class Pipeline:
                 continue
             uniq.append(b)
         tracks = self.tracker.update(uniq, t)
+        for tr in self.tracker.ended:
+            if tr.event_id and not getattr(tr, "is_robot", False):
+                self._track_update(tr, "left", t)
         robot_xy = self._robot_xy()
         events, shown = [], []
         for tr in tracks:
@@ -374,14 +393,20 @@ class Pipeline:
                     self.stats["robot_suppressed"] += 1
                 tr.evented = True  # the robot itself: never an event
                 continue
+            if tr.evented and tr.event_id and tr.last_t == t and \
+                    t - tr.last_update >= float(self.cfg["events"].get("track_update_s", 3.0)):
+                tr.last_update = t
+                self._track_update(tr, "moving", t)
             if tr.evented or tr.hits < dcfg.get("min_hits", 2):
                 continue
             tr.evented = True
             if self._cooldown(tr.label, g, t):
                 continue
+            mo = motion_of(tr.path, self.size, self.ground_of)
             ev = Event(camera=getattr(self, "camera_id", None) or self.cfg["camera"]["name"], label=tr.label, confidence=round(tr.best_conf, 3),
                        box=b.as_list(), foot=[round(b.foot[0], 1), round(b.foot[1], 1)], ground=g, track=tr.id,
-                       description=f"{tr.label} (detector)")
+                       description=f"{tr.label} (detector)" + (f", {describe(mo)}" if mo else ""), motion=mo)
+            tr.event_id, tr.last_update = ev.id, t
             snap = redact(frame, self.zones)
             self.stats["events"] += 1
             d = ev.to_dict()
@@ -391,6 +416,22 @@ class Pipeline:
         self.last_boxes = shown
         self._render(frame, regions, shown, tags)
         return events
+
+    def _track_update(self, tr, state: str, t: float) -> None:
+        """The evented track's newest box + direction of travel -> on_track (state "moving" or "left": unseen for
+        the tracker's max age, so it walked out of view or hid)."""
+        if not self.on_track:
+            return
+        b = tr.box
+        info = {"state": state, "label": tr.label, "box": b.as_list(), "foot": [round(b.foot[0], 1), round(b.foot[1], 1)],
+                "ground": self.ground_of(*b.foot), "motion": motion_of(tr.path, self.size, self.ground_of),
+                "seen_ago_s": round(max(0.0, t - tr.last_t), 1), "ts": time.time()}
+        if state == "left":
+            info["exit_edge"] = _edge_of(b, self.size)
+        try:
+            self.on_track(tr.event_id, info)
+        except Exception:
+            log.warning("on_track failed", exc_info=True)
 
     def _box_has_tag(self, frame, b) -> bool:
         H, W = frame.shape[:2]

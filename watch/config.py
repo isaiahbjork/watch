@@ -36,7 +36,7 @@ DEFAULTS: dict = {
     "tag": {"id": 0, "size_m": 0.12, "dx": 0.0, "dy": 0.0, "dz": 0.09, "latency_s": 0.15, "max_speed": 0.6,
             "max_yaw_rate": 0.6},
     "vision": {"enabled": False, "min_interval_s": 20, "max_per_hour": 30, "cache_s": 600},
-    "events": {"retention_days": 7, "cooldown_s": 30},
+    "events": {"retention_days": 7, "cooldown_s": 30, "track_update_s": 3.0},
     "robot": {
         "kind": "heel",
         "state_url": "",  # hub WS for pose (read-only viewer), e.g. ws://127.0.0.1:8766/ws
