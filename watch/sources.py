@@ -153,7 +153,9 @@ def avf_source(device_name: str, fps: float = 30, size=(1920, 1080), mode=(1920,
 def url_source(url: str, fps: float = 30, size=(1920, 1080)) -> FfmpegSource:
     args = []
     if url.startswith(("rtsp://", "rtsps://")):
-        args += ["-rtsp_transport", "tcp"]
+        # -timeout: a stalled camera connection (a second client, a WiFi drop) ends ffmpeg in 5 s and the pipeline
+        # reconnects; without it ffmpeg waited forever and the feed sat at ~0 fps (12-13, Teckin back yard cam)
+        args += ["-rtsp_transport", "tcp", "-timeout", "5000000"]
     args += ["-i", url]
     # size unknown up front: always scale to `size` (keep the stream's aspect in the config)
     return FfmpegSource(args, tuple(size), fps, url.split("@")[-1], probe_size=(-1, -1))
