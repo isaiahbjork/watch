@@ -107,11 +107,22 @@ class FfmpegSource(Source):
                 self._err.append(s)
                 del self._err[:-20]
 
+    STALL_S = 4.0         # no new frame this long after the first one: the feed is stuck, reconnect
+    FIRST_FRAME_S = 20.0  # opening a camera can take a while
+
     def read(self):
         with self._cond:
+            t0 = time.monotonic()
             while self._got >= self._seq and not self._eof:
-                self._cond.wait(5.0)
+                self._cond.wait(0.5)
                 if self.proc.poll() is not None and self._got >= self._seq:
+                    break
+                limit = self.STALL_S if self._seq else self.FIRST_FRAME_S
+                if self._got >= self._seq and time.monotonic() - t0 > limit:
+                    # 12-13 Teckin cam: its RTSP server trickled ~1 KB/s for minutes (enough to beat the socket
+                    # timeout) and the feed froze; kill ffmpeg so the pipeline reconnects in ~2 s
+                    log.warning("%s: no frame for %.0f s, reconnecting", self.name, limit)
+                    self.proc.kill()
                     break
             if self._got >= self._seq:
                 return None
