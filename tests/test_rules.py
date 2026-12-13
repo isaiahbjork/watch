@@ -71,6 +71,16 @@ def test_candidates_label_camera_cooldown(tmp_path):
     assert r.delete(rule["id"]) and not r.delete(rule["id"])
 
 
+def test_cooldown_is_per_camera(tmp_path):
+    """A rule that fired on cam-a still fires for a sighting on cam-b (the intruder moved camera to camera)."""
+    r = Rules(tmp_path / "rules.json", client=FakeClaude(), now=lambda: NOW)
+    rule = r.add({"text": TEXT, "action": "dispatch", "cooldown_s": 300}, ["cam-a", "cam-b"])
+    ev = {"label": "person", "box": [0, 0, 10, 10], "foot": [5, 10]}
+    r.fired(rule["id"], "cam-a")
+    assert r.candidates(ev, "cam-a") == []
+    assert [c["id"] for c in r.candidates(ev, "cam-b")] == [rule["id"]]
+
+
 def test_rule_fires_notify_and_dispatch_through_the_app(tmp_path):
     from tests.test_server import FakeRobot, make
 

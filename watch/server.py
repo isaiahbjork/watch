@@ -166,15 +166,16 @@ class App:
             return
         loop = asyncio.get_running_loop()
         for r in cands:
-            if time.time() - self._rule_try.get(r["id"], 0) < 20:  # a burst of events: one Claude look per rule
+            key = (r["id"], cam.id)  # a burst of events: one Claude look per rule per camera
+            if time.time() - self._rule_try.get(key, 0) < 20:
                 continue
-            self._rule_try[r["id"]] = time.time()
+            self._rule_try[key] = time.time()
             v = await loop.run_in_executor(None, self.rules.judge, r, d, snapshot)
             if v is None or not v["match"]:
                 if v is not None:
                     log.info("rule %s: no (%s)", r["id"], v["line"])
                 continue
-            self.rules.fired(r["id"])
+            self.rules.fired(r["id"], cam.id)
             rule = {"id": r["id"], "text": r["text"], "verdict": v["line"], "action": r["action"]}
             d = self.store.update(d["id"], rule=rule, description=v["line"] or d["description"]) or d
             log.info("rule %s fired on %s: %s", r["id"], d["id"], v["line"])

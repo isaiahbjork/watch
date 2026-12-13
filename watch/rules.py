@@ -264,7 +264,10 @@ class Rules:
                 continue
             if r.get("zones") and zone_check is not None and not zone_check(r["zones"], event):
                 continue
-            if r.get("last_fired_ts") and now_ts - r["last_fired_ts"] < float(r.get("cooldown_s") or 300):
+            # cooldown per camera: a sighting on a second camera still fires while the first one's dispatch runs
+            by_cam = r.get("last_fired_by_cam")
+            last = by_cam.get(camera_id) if isinstance(by_cam, dict) else r.get("last_fired_ts")
+            if last and now_ts - last < float(r.get("cooldown_s") or 300):
                 continue
             out.append(r)
         return out
@@ -302,13 +305,17 @@ class Rules:
             return None
         return {"match": bool(out.get("match")), "line": str(out.get("line") or "")[:200]}
 
-    def fired(self, rid: str):
+    def fired(self, rid: str, camera_id: str | None = None):
         with self._lock:
             for r in self.rules:
                 if r["id"] == rid:
                     r["fires"] = int(r.get("fires") or 0) + 1
                     r["last_fired"] = _iso(self._now())
                     r["last_fired_ts"] = time.time()
+                    if camera_id:
+                        by_cam = r.get("last_fired_by_cam") if isinstance(r.get("last_fired_by_cam"), dict) else {}
+                        by_cam[camera_id] = r["last_fired_ts"]
+                        r["last_fired_by_cam"] = by_cam
             self._save()
 
     def status(self) -> dict:
